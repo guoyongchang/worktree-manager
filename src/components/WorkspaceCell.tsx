@@ -296,6 +296,7 @@ export function WorkspaceCell({ initialWorkspacePath, closable, onClose }: Works
                   switching={actions.switchingWorktree}
                   onDelete={actions.selectedWorktree?.is_archived ? () => actions.setDeleteConfirmWorktree(actions.selectedWorktree) : undefined}
                   onRemoveProject={!actions.selectedWorktree ? actions.handleRemoveProject : undefined}
+                  onAddProject={() => modals.setModal('showAddProjectModal', true)}
                   onAddProjectToWorktree={() => modals.setModal('showAddProjectToWorktreeModal', true)}
                   error={workspace.error}
                   onClearError={() => workspace.setError(null)}
