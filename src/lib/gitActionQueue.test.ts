@@ -4,6 +4,7 @@ import {
   getBusyGitProjectKeys,
   getProjectGitQueueState,
   markProjectGitCancelling,
+  normalizeGitProjectKey,
   resetGitActionQueuesForTest,
   subscribeProjectGitQueue,
 } from './gitActionQueue';
@@ -137,5 +138,50 @@ describe('gitActionQueue', () => {
     await p;
     expect(getProjectGitQueueState('/ws/proj-c').busy).toBe(false);
     unsub();
+  });
+
+  it('normalizes Windows drive paths, UNC paths, extended-length prefixes, and Unix paths canonically', () => {
+    expect(normalizeGitProjectKey('C:\\Users\\Dev\\Repo\\')).toBe('c:/users/dev/repo');
+    expect(normalizeGitProjectKey('c:/users/dev/repo')).toBe('c:/users/dev/repo');
+    expect(normalizeGitProjectKey('\\\\?\\C:\\Users\\Dev\\Repo\\')).toBe('c:/users/dev/repo');
+    expect(normalizeGitProjectKey('  C:\\\\Users\\\\Dev//Repo///  ')).toBe('c:/users/dev/repo');
+    expect(normalizeGitProjectKey('C:\\')).toBe('c:/');
+    expect(normalizeGitProjectKey('C:/')).toBe('c:/');
+    expect(normalizeGitProjectKey('\\\\server\\share\\repo\\')).toBe('//server/share/repo');
+    expect(normalizeGitProjectKey('\\\\?\\UNC\\server\\share\\repo\\')).toBe('//server/share/repo');
+    expect(normalizeGitProjectKey('/Users/Dev/Repo/')).toBe('/Users/Dev/Repo');
+    expect(normalizeGitProjectKey('/')).toBe('/');
+  });
+
+  it('queues and reads state using the same key across Windows path variants', async () => {
+    let resolveFirst: () => void = () => {};
+    const events: string[] = [];
+
+    const first = enqueueProjectGitAction('C:\\Workspace\\Projects\\Api\\', 'switchBranch', () => {
+      events.push('first:start');
+      return new Promise<void>((resolve) => {
+        resolveFirst = () => {
+          events.push('first:end');
+          resolve();
+        };
+      });
+    });
+
+    const second = enqueueProjectGitAction('\\\\?\\c:/workspace/projects/api', 'pull', async () => {
+      events.push('second:start');
+    });
+
+    expect(events).toEqual(['first:start']);
+    expect(getProjectGitQueueState('c:\\workspace\\projects\\api\\')).toMatchObject({
+      busy: true,
+      activeAction: 'switchBranch',
+      queuedCount: 1,
+    });
+    expect(getBusyGitProjectKeys().has(normalizeGitProjectKey('C:\\Workspace\\Projects\\Api'))).toBe(true);
+
+    resolveFirst();
+    await first;
+    await second;
+    expect(events).toEqual(['first:start', 'first:end', 'second:start']);
   });
 });

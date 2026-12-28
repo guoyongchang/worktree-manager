@@ -56,6 +56,7 @@ import {
   getProjectGitQueueState,
   isProjectGitBusy,
   markProjectGitCancelling,
+  normalizeGitProjectKey,
   subscribeProjectGitQueue,
 } from '@/lib/gitActionQueue';
 import type { WorkspaceConfig } from '@/types';
@@ -139,7 +140,7 @@ interface GitOperationsProps {
   currentBranch: string;
   worktreeDisplayName?: string;
   workspaceConfig?: WorkspaceConfig;
-  onSilentRefresh?: () => void | Promise<void>;
+  onSilentRefresh?: () => void | Promise<unknown>;
   onOpenTerminal?: (path: string) => void;
   autoRefreshSlot?: number;
   initialStats?: BranchDiffStats;
@@ -208,6 +209,9 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   const fetchingSyncingRef = useRef(fetchingSyncing);
   const activeActionRef = useRef(activeAction);
   const committingRef = useRef(committing);
+  const queueBusyRef = useRef(queueState.busy);
+  const progressDoneRef = useRef(progressDone);
+  const lastExternalQueueStartRef = useRef<number | null>(null);
   const autoRefreshInFlightRef = useRef(false);
   const loadStatsVersionRef = useRef(0);
   const onStatsChangedRef = useRef(onStatsChanged);
@@ -240,6 +244,15 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   useEffect(() => {
     committingRef.current = committing;
   }, [committing]);
+
+  useEffect(() => {
+    queueBusyRef.current = queueState.busy;
+  }, [queueState.busy]);
+
+  useEffect(() => {
+    progressDoneRef.current = progressDone;
+  }, [progressDone]);
+
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
@@ -260,10 +273,27 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
         step: string;
       }>('git-progress', (event) => {
         const payload = event.payload;
-        const incoming = payload.path.replace(/\\/g, '/');
-        const local = projectPath.replace(/\\/g, '/');
+        const incoming = normalizeGitProjectKey(payload.path);
+        const local = normalizeGitProjectKey(projectPath);
         if (incoming !== local) return;
-        if (!acceptProgressRef.current && !activeActionRef.current && !fetchingSyncingRef.current && !committingRef.current) return;
+        if (
+          !acceptProgressRef.current &&
+          !activeActionRef.current &&
+          !fetchingSyncingRef.current &&
+          !committingRef.current &&
+          !queueBusyRef.current &&
+          !isProjectGitBusy(projectPath)
+        ) return;
+        if (
+          progressDoneRef.current &&
+          !activeActionRef.current &&
+          !fetchingSyncingRef.current &&
+          !committingRef.current
+        ) {
+          clearTimeout(mergeProgressTimerRef.current);
+          progressGenRef.current += 1;
+          setProgressDone(false);
+        }
         if (payload.step !== lastProgressStepRef.current) {
           lastProgressStepRef.current = payload.step;
           stepStartedAtRef.current = Date.now();
@@ -289,11 +319,16 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     progressStartedAtRef.current = startedAt;
     stepStartedAtRef.current = startedAt;
     lastProgressStepRef.current = null;
+    lastExternalQueueStartRef.current = currentQueue.busy ? (currentQueue.startedAt ?? null) : null;
     activeActionRef.current = null;
     acceptProgressRef.current = false;
     setActiveAction(null);
     setMergeStep(null);
+    setMergeStepTarget('');
+    setMergeStepCurrentBranch('');
     setProgressDone(false);
+    setElapsedSeconds(0);
+    setDisplayPercent(10);
     setFetchingSyncing(false);
     hardTimeoutRejectRef.current = null;
   }, [projectPath]);
@@ -310,6 +345,35 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     setMergeStep(null);
   }, [queueState.busy, activeAction, fetchingSyncing, committing, progressDone, mergeStep]);
 
+  useEffect(() => {
+    if (!queueState.busy || activeAction || fetchingSyncing || committing) {
+      if (!queueState.busy) {
+        lastExternalQueueStartRef.current = null;
+      } else if (queueState.startedAt != null) {
+        lastExternalQueueStartRef.current = queueState.startedAt;
+      }
+      return;
+    }
+    if (queueState.startedAt == null || queueState.startedAt === lastExternalQueueStartRef.current) {
+      return;
+    }
+    const previousTaskWasDone = progressDone;
+    lastExternalQueueStartRef.current = queueState.startedAt;
+    progressStartedAtRef.current = queueState.startedAt;
+    stepStartedAtRef.current = queueState.startedAt;
+    setElapsedSeconds(0);
+    setDisplayPercent(10);
+    if (previousTaskWasDone) {
+      clearTimeout(mergeProgressTimerRef.current);
+      progressGenRef.current += 1;
+      lastProgressStepRef.current = null;
+      setProgressDone(false);
+      setMergeStep(null);
+      setMergeStepTarget('');
+      setMergeStepCurrentBranch('');
+    }
+  }, [queueState.busy, queueState.startedAt, activeAction, fetchingSyncing, committing, progressDone]);
+
   const handleCancelActiveOp = useCallback(() => {
     if (!canCancelActiveOp || isCancelling) return;
     markProjectGitCancelling(projectPath, true);
@@ -325,6 +389,15 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
       return;
     }
     if (!progressVisible) {
+      acceptProgressRef.current = false;
+      progressStartedAtRef.current = null;
+      stepStartedAtRef.current = null;
+      lastProgressStepRef.current = null;
+      setMergeStep(null);
+      setMergeStepTarget('');
+      setMergeStepCurrentBranch('');
+      setElapsedSeconds(0);
+      setDisplayPercent(10);
       return;
     }
     if (progressStartedAtRef.current == null) {
@@ -539,7 +612,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
 
   const awaitParentRefresh = async () => {
     const maybePromise = onSilentRefreshRef.current?.();
-    if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
       let timerId: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
@@ -917,11 +990,15 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
               {isCancelling
                 ? t('git.opCancelling')
                 : mergeStep
-                  ? t(OP_STEP_I18N[mergeStep] ?? 'git.merging', {
-                      branch: mergeStep === 'restore' ? mergeStepCurrentBranch : (mergeStepTarget || currentBranch),
-                    })
+                  ? queueState.activeAction === 'switchBranch' && mergeStep === 'checkout'
+                    ? t('git.opSwitchCheckout', { branch: mergeStepTarget || currentBranch })
+                    : t(OP_STEP_I18N[mergeStep] ?? 'git.merging', {
+                        branch: mergeStep === 'restore' ? mergeStepCurrentBranch : (mergeStepTarget || currentBranch),
+                      })
                   : queueState.busy
-                    ? t('git.opQueued')
+                    ? queueState.activeAction === 'switchBranch'
+                      ? t('git.switchingBranch')
+                      : t('git.opQueued')
                     : t('git.syncRemote')}
             </span>
             <div className="flex items-center gap-2 shrink-0">

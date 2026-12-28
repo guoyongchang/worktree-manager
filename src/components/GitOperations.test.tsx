@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GitOperations, type GitOperationsHandle } from './GitOperations';
-import { resetGitActionQueuesForTest } from '@/lib/gitActionQueue';
+import { enqueueProjectGitAction, resetGitActionQueuesForTest } from '@/lib/gitActionQueue';
 
 const backend = vi.hoisted(() => ({
   syncWithBaseBranch: vi.fn(),
@@ -740,5 +740,224 @@ describe('GitOperations', () => {
       await ref.current!.triggerRefresh();
     });
     expect(onSilentRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards Windows git-progress events for queued switchBranch and switches checkout copy', async () => {
+    backend.isTauri.mockReturnValue(true);
+    let resolveSwitch: () => void = () => {};
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath="C:\\Users\\Dev\\Projects\\Api"
+          projectName="api"
+          baseBranch="uat"
+          testBranch="test"
+          currentBranch="feat/win"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    });
+    expect(tauriEvent.listen).toHaveBeenCalled();
+
+    let switchPromise!: Promise<void>;
+    await act(async () => {
+      switchPromise = enqueueProjectGitAction(
+        'c:/users/dev/projects/api/',
+        'switchBranch',
+        () => new Promise<void>((resolve) => {
+          resolveSwitch = resolve;
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // Before first git-progress arrives, fallback shows switchingBranch instead of opQueued.
+    expect(screen.getByText('git.switchingBranch')).toBeInTheDocument();
+    expect(screen.queryByText('git.opQueued')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'git.pull' })).toBeDisabled();
+
+    // Extended-length Windows path in event payload must match local projectPath.
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: '\\\\?\\C:\\Users\\Dev\\Projects\\Api\\',
+        target: 'HEAD',
+        currentBranch: 'feat/win',
+        step: 'fetch',
+      });
+    });
+    expect(screen.getByText('git.opFetch')).toBeInTheDocument();
+
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: 'c:\\users\\dev\\projects\\api',
+        target: 'HEAD',
+        currentBranch: 'feat/win',
+        step: 'checkout',
+      });
+    });
+    expect(screen.getByText('git.opSwitchCheckout')).toBeInTheDocument();
+
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: 'C:/Users/Dev/Projects/Api',
+        target: 'HEAD',
+        currentBranch: 'HEAD',
+        step: 'pull',
+      });
+    });
+    expect(screen.getByText('git.opPull')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSwitch();
+      await switchPromise;
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('git.opPull')).not.toBeInTheDocument();
+    expect(screen.queryByText('git.switchingBranch')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'git.pull' })).toBeEnabled();
+  });
+
+  it('shows git.switchingBranch fallback in browser mode and keeps git.opQueued for other queued actions', async () => {
+    backend.isTauri.mockReturnValue(false);
+    let resolveSwitch: () => void = () => {};
+    let resolveOther: () => void = () => {};
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath="/tmp/worktree/browser-api"
+          projectName="browser-api"
+          baseBranch="uat"
+          testBranch="test"
+          currentBranch="feat/browser"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    let switchPromise!: Promise<void>;
+    await act(async () => {
+      switchPromise = enqueueProjectGitAction(
+        '/tmp/worktree/browser-api',
+        'switchBranch',
+        () => new Promise<void>((resolve) => {
+          resolveSwitch = resolve;
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('git.switchingBranch')).toBeInTheDocument();
+    expect(screen.queryByText('git.opQueued')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSwitch();
+      await switchPromise;
+      await Promise.resolve();
+    });
+
+    let otherPromise!: Promise<void>;
+    await act(async () => {
+      otherPromise = enqueueProjectGitAction(
+        '/tmp/worktree/browser-api',
+        'refresh',
+        () => new Promise<void>((resolve) => {
+          resolveOther = resolve;
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('git.opQueued')).toBeInTheDocument();
+    expect(screen.queryByText('git.switchingBranch')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveOther();
+      await otherPromise;
+    });
+  });
+
+  it('resets elapsed timer and step state when progressVisible becomes false', async () => {
+    backend.isTauri.mockReturnValue(true);
+    let resolveFirst: () => void = () => {};
+    let resolveSecond: () => void = () => {};
+    const projectPath = '/tmp/worktree/reset-api';
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath={projectPath}
+          projectName="reset-api"
+          baseBranch="uat"
+          testBranch="test"
+          currentBranch="feat/reset"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    });
+
+    let firstPromise!: Promise<void>;
+    await act(async () => {
+      firstPromise = enqueueProjectGitAction(
+        projectPath,
+        'switchBranch',
+        () => new Promise<void>((resolve) => {
+          resolveFirst = resolve;
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: projectPath,
+        target: 'HEAD',
+        currentBranch: 'feat/reset',
+        step: 'pull',
+      });
+      await vi.advanceTimersByTimeAsync(5_200);
+    });
+    expect(screen.getByText('git.opPull')).toBeInTheDocument();
+    expect(screen.getByText('5s')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirst();
+      await firstPromise;
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('5s')).not.toBeInTheDocument();
+
+    let secondPromise!: Promise<void>;
+    await act(async () => {
+      secondPromise = enqueueProjectGitAction(
+        projectPath,
+        'switchBranch',
+        () => new Promise<void>((resolve) => {
+          resolveSecond = resolve;
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('git.switchingBranch')).toBeInTheDocument();
+    expect(screen.queryByText('git.opPull')).not.toBeInTheDocument();
+    expect(screen.getByText('0s')).toBeInTheDocument();
+    expect(document.querySelector('[style*="width: 10%"]')).toBeTruthy();
+
+    await act(async () => {
+      resolveSecond();
+      await secondPromise;
+    });
   });
 });

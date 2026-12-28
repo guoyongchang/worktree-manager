@@ -983,6 +983,8 @@
   "git.opStatus": "Reading changes...",
   "git.opSyncLocal": "Syncing local state...",
   "git.opQueued": "Waiting for previous Git operation...",
+  "git.switchingBranch": "Switching branch...",
+  "git.opSwitchCheckout": "Switching to {{branch}}...",
   "git.opCancelling": "Cancelling and restoring branch...",
   "git.queuedCount": "+{{count}} queued",
   "git.cancelOperation": "Cancel",

@@ -51,7 +51,7 @@ export interface UseWorkspaceReturn {
   openInEditor: (path: string, editor: EditorType) => Promise<void>;
   openInTerminal: (path: string, terminal?: string) => Promise<void>;
   revealInFinder: (path: string) => Promise<void>;
-  switchBranch: (projectPath: string, branch: string) => Promise<void>;
+  switchBranch: (projectPath: string, branch: string, options?: { reload?: boolean }) => Promise<void>;
   saveConfig: (config: WorkspaceConfig) => Promise<void>;
   scanLinkedFolders: (projectPath: string) => Promise<ScannedFolder[]>;
   addProjectToWorktree: (request: AddProjectToWorktreeRequest, options?: { reload?: boolean }) => Promise<void>;
@@ -431,11 +431,18 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
     }
   }, []);
 
-  const switchBranch = useCallback(async (projectPath: string, branch: string) => {
+  const switchBranch = useCallback(async (
+    projectPath: string,
+    branch: string,
+    options?: { reload?: boolean },
+  ) => {
+    const reload = options?.reload ?? true;
     try {
       await callBackend("switch_branch", { request: { project_path: projectPath, branch } });
       recordBranchSwitch();
-      await loadData();
+      if (reload) {
+        await loadData();
+      }
     } catch (e) {
       setError(String(e));
       throw e; // Re-throw so caller can handle

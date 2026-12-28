@@ -48,9 +48,22 @@ const globalListeners = new Set<() => void>();
 let busyKeysSnapshot: ReadonlySet<string> = new Set();
 
 export function normalizeGitProjectKey(projectPath: string): string {
-  const normalized = projectPath.trim().replace(/\\/g, '/');
-  if (normalized.length > 1 && normalized.endsWith('/')) {
-    return normalized.replace(/\/+$/, '');
+  let normalized = projectPath.trim().replace(/\\/g, '/');
+  if (/^\/\/\?\/UNC\//i.test(normalized)) {
+    normalized = '//' + normalized.slice(8);
+  } else if (/^\/\/\?\/[a-zA-Z]:/.test(normalized)) {
+    normalized = normalized.slice(4);
+  }
+  if (/^\/\/[^/]/.test(normalized)) {
+    normalized = '//' + normalized.slice(2).replace(/\/+/g, '/');
+  } else {
+    normalized = normalized.replace(/\/+/g, '/');
+  }
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  if (/^[a-zA-Z]:(?:\/|$)/.test(normalized)) {
+    normalized = normalized.toLowerCase();
   }
   return normalized;
 }

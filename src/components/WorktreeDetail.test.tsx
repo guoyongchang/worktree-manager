@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { forwardRef, useImperativeHandle } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 class ResizeObserverMock {
   observe() {}
@@ -9,6 +10,15 @@ class ResizeObserverMock {
 global.ResizeObserver = ResizeObserverMock;
 
 import { WorktreeDetail } from './WorktreeDetail';
+import { isProjectGitBusy, resetGitActionQueuesForTest } from '@/lib/gitActionQueue';
+
+const backendMocks = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  getPlatform: vi.fn(() => 'mac' as const),
+  openLink: vi.fn(),
+  getVaultStatus: vi.fn().mockResolvedValue({ connected: false, vault_path: null, synced_items: [] }),
+  triggerSyncMock: vi.fn<() => Promise<void>>(() => Promise.resolve()),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -22,13 +32,21 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('@/lib/backend', () => ({
-  isTauri: () => false,
-  getPlatform: () => 'mac',
-  openLink: vi.fn(),
+  isTauri: backendMocks.isTauri,
+  getPlatform: backendMocks.getPlatform,
+  openLink: backendMocks.openLink,
+  getVaultStatus: backendMocks.getVaultStatus,
 }));
 
 vi.mock('./GitOperations', () => ({
-  GitOperations: () => <div data-testid="git-operations" />,
+  GitOperations: forwardRef((_props: unknown, ref) => {
+    useImperativeHandle(ref, () => ({
+      triggerSync: () => backendMocks.triggerSyncMock(),
+      triggerPull: () => Promise.resolve(),
+      triggerRefresh: () => Promise.resolve(),
+    }));
+    return <div data-testid="git-operations" />;
+  }),
 }));
 
 vi.mock('./ChangedFilesPanel', () => ({
@@ -41,6 +59,13 @@ vi.mock('./Toast', () => ({
 }));
 
 describe('WorktreeDetail', () => {
+  afterEach(() => {
+    resetGitActionQueuesForTest();
+    backendMocks.isTauri.mockReturnValue(false);
+    backendMocks.triggerSyncMock.mockImplementation(() => Promise.resolve());
+    vi.clearAllMocks();
+  });
+
   it('hides the changed files review tab and does not navigate when clicking uncommitted changes', () => {
     render(
       <WorktreeDetail
@@ -232,5 +257,204 @@ describe('WorktreeDetail', () => {
 
     expect(screen.getByRole('button', { name: 'detail.restore' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'detail.deleting' })).toBeDisabled();
+  });
+
+  it('switchAllProjects passes reload:false inside per-repo queue lock and reloads once after all switches settle', async () => {
+    backendMocks.isTauri.mockReturnValue(true);
+
+    const deferredByPath = new Map<string, () => void>();
+    const onSwitchBranch = vi.fn((projectPath: string) => {
+      return new Promise<void>((resolve) => {
+        deferredByPath.set(projectPath, resolve);
+      });
+    });
+    let resolveReload: () => void = () => {};
+    const onSilentRefresh = vi.fn(
+      () => new Promise<void>((resolve) => {
+        resolveReload = resolve;
+      }),
+    );
+    const onRefresh = vi.fn();
+
+    await act(async () => {
+      render(
+        <WorktreeDetail
+          selectedWorktree={null}
+          mainWorkspace={{
+            name: 'clp',
+            path: '/ws/clp',
+            projects: [
+              {
+                name: 'api',
+                path: '/ws/clp/projects/api',
+                current_branch: 'feat/a',
+                base_branch: 'main',
+                test_branch: 'test',
+                has_uncommitted: false,
+                uncommitted_count: 0,
+                is_merged_to_test: true,
+                is_merged_to_base: true,
+                ahead_of_base: 0,
+                behind_base: 0,
+                ahead_of_test: 0,
+                unpushed_commits: 0,
+                linked_folders: [],
+              },
+              {
+                name: 'web',
+                path: '/ws/clp/projects/web',
+                current_branch: 'feat/b',
+                base_branch: 'main',
+                test_branch: 'test',
+                has_uncommitted: false,
+                uncommitted_count: 0,
+                is_merged_to_test: true,
+                is_merged_to_base: true,
+                ahead_of_base: 0,
+                behind_base: 0,
+                ahead_of_test: 0,
+                unpushed_commits: 0,
+                linked_folders: [],
+              },
+            ],
+          }}
+          selectedEditor="vscode"
+          showEditorMenu={false}
+          onShowEditorMenu={vi.fn()}
+          onSelectEditor={vi.fn()}
+          onOpenInEditor={vi.fn()}
+          onOpenInTerminal={vi.fn()}
+          onRevealInFinder={vi.fn()}
+          onSwitchBranch={onSwitchBranch}
+          onRefresh={onRefresh}
+          onSilentRefresh={onSilentRefresh}
+          onArchive={vi.fn()}
+          onRestore={vi.fn()}
+          onClearError={vi.fn()}
+          error={null}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const topBaseBtn = screen.getAllByRole('button', { name: /^BASE/ })[0];
+    await act(async () => {
+      fireEvent.click(topBaseBtn);
+      await Promise.resolve();
+    });
+
+    expect(onSwitchBranch).toHaveBeenCalledTimes(2);
+    expect(onSwitchBranch).toHaveBeenCalledWith('/ws/clp/projects/api', 'main', { reload: false });
+    expect(onSwitchBranch).toHaveBeenCalledWith('/ws/clp/projects/web', 'main', { reload: false });
+    expect(isProjectGitBusy('/ws/clp/projects/api')).toBe(true);
+    expect(isProjectGitBusy('/ws/clp/projects/web')).toBe(true);
+    expect(onSilentRefresh).not.toHaveBeenCalled();
+
+    // Resolving both switches must release per-repo queue locks BEFORE the single reload completes.
+    await act(async () => {
+      deferredByPath.get('/ws/clp/projects/api')?.();
+      deferredByPath.get('/ws/clp/projects/web')?.();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(isProjectGitBusy('/ws/clp/projects/api')).toBe(false);
+    expect(isProjectGitBusy('/ws/clp/projects/web')).toBe(false);
+    expect(onSilentRefresh).toHaveBeenCalledTimes(1);
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(topBaseBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveReload();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(topBaseBtn).toBeEnabled();
+  });
+
+  it('disables top BASE|TEST|HEAD buttons whenever mainAction is non-null', async () => {
+    backendMocks.isTauri.mockReturnValue(true);
+
+    let resolveSync: () => void = () => {};
+    backendMocks.triggerSyncMock.mockImplementation(
+      () => new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      }),
+    );
+
+    await act(async () => {
+      render(
+        <WorktreeDetail
+          selectedWorktree={null}
+          mainWorkspace={{
+            name: 'clp',
+            path: '/ws/clp',
+            projects: [
+              {
+                name: 'api',
+                path: '/ws/clp/projects/api',
+                current_branch: 'feat/a',
+                base_branch: 'main',
+                test_branch: 'test',
+                has_uncommitted: false,
+                uncommitted_count: 0,
+                is_merged_to_test: true,
+                is_merged_to_base: true,
+                ahead_of_base: 0,
+                behind_base: 0,
+                ahead_of_test: 0,
+                unpushed_commits: 0,
+                linked_folders: [],
+              },
+            ],
+          }}
+          selectedEditor="vscode"
+          showEditorMenu={false}
+          onShowEditorMenu={vi.fn()}
+          onSelectEditor={vi.fn()}
+          onOpenInEditor={vi.fn()}
+          onOpenInTerminal={vi.fn()}
+          onRevealInFinder={vi.fn()}
+          onSwitchBranch={vi.fn()}
+          onSilentRefresh={vi.fn().mockResolvedValue(undefined)}
+          onArchive={vi.fn()}
+          onRestore={vi.fn()}
+          onClearError={vi.fn()}
+          error={null}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const topBaseBtn = screen.getAllByRole('button', { name: /^BASE/ })[0];
+    const topTestBtn = screen.getAllByRole('button', { name: /^TEST/ })[0];
+    const topHeadBtn = screen.getAllByRole('button', { name: /^HEAD/ })[0];
+    const toolbar = topBaseBtn.parentElement!;
+    const syncAllBtn = toolbar.querySelectorAll('button')[0];
+
+    expect(topBaseBtn).toBeEnabled();
+    expect(topTestBtn).toBeEnabled();
+    expect(topHeadBtn).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(syncAllBtn);
+      await Promise.resolve();
+    });
+
+    expect(topBaseBtn).toBeDisabled();
+    expect(topTestBtn).toBeDisabled();
+    expect(topHeadBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveSync();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(topBaseBtn).toBeEnabled();
+    expect(topTestBtn).toBeEnabled();
+    expect(topHeadBtn).toBeEnabled();
   });
 });

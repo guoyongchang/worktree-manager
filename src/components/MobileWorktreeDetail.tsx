@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, type FC } from 'react';
+import { useState, useCallback, useRef, useEffect, useSyncExternalStore, type FC } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { BackIcon } from './Icons';
@@ -6,6 +6,13 @@ import { GitOperations } from './GitOperations';
 import { Terminal as TerminalIcon, Plus, FolderGit2 } from 'lucide-react';
 import { TerminalPanel } from './TerminalPanel';
 import { copyText } from '../lib/clipboard';
+import {
+    enqueueProjectGitAction,
+    getBusyGitProjectKeys,
+    isProjectGitBusy,
+    normalizeGitProjectKey,
+    subscribeAnyProjectGitQueue,
+} from '../lib/gitActionQueue';
 import type {
     WorktreeListItem,
     MainWorkspaceStatus,
@@ -22,7 +29,7 @@ interface MobileWorktreeDetailProps {
     selectedWorktree: WorktreeListItem | null;
     mainWorkspace: MainWorkspaceStatus | null;
     onBack: () => void;
-    onSwitchBranch?: (path: string, branch: string) => Promise<void>;
+    onSwitchBranch?: (path: string, branch: string, options?: { reload?: boolean }) => Promise<void>;
     onArchive?: () => void;
     onRestore?: (name: string) => void;
     onDelete?: () => void;
@@ -31,8 +38,8 @@ interface MobileWorktreeDetailProps {
     onRevealInFinder?: (path: string) => void;
     onOpenTerminalPanel?: (path: string) => void;
     onAddProjectToWorktree?: () => void;
-    onRefresh?: () => void;
-    onSilentRefresh?: () => void;
+    onRefresh?: () => void | Promise<unknown>;
+    onSilentRefresh?: () => void | Promise<unknown>;
     selectedEditor?: EditorType;
     onSelectEditor?: (e: EditorType) => void;
     error?: string | null;
@@ -121,7 +128,8 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
 }) => {
     const { t } = useTranslation();
     const [activeTab, setActiveTab] = useState<DetailTab>('projects');
-    const [switchingBranch, setSwitchingBranch] = useState<string | null>(null);
+    const [switchingProjects, setSwitchingProjects] = useState<string[]>([]);
+    const busyGitKeys = useSyncExternalStore(subscribeAnyProjectGitQueue, getBusyGitProjectKeys);
     const [expandedProject, setExpandedProject] = useState<string | null>(null);
     const [terminalFullscreen, setTerminalFullscreen] = useState(false);
 
@@ -145,15 +153,17 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
         setTimeout(() => window.dispatchEvent(new Event('resize')), 100);
     }, []);
 
-    const handleSwitchBranch = useCallback(async (branch: string) => {
-        if (!selectedWorktree || !onSwitchBranch) return;
-        setSwitchingBranch(branch);
+    const handleSwitchBranch = useCallback(async (projectPath: string, branch: string) => {
+        if (!onSwitchBranch || isProjectGitBusy(projectPath)) return;
+        setSwitchingProjects(prev => (prev.includes(projectPath) ? prev : [...prev, projectPath]));
         try {
-            await onSwitchBranch(selectedWorktree.path, branch);
+            await enqueueProjectGitAction(projectPath, 'switchBranch', () => onSwitchBranch(projectPath, branch));
+        } catch {
+            // Error is surfaced by the caller via the `error` prop
         } finally {
-            setSwitchingBranch(null);
+            setSwitchingProjects(prev => prev.filter(p => p !== projectPath));
         }
-    }, [selectedWorktree, onSwitchBranch]);
+    }, [onSwitchBranch]);
 
     const handleCopyPath = useCallback(async (path: string) => {
         await copyText(path);
@@ -293,38 +303,46 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                             {/* Branch switch buttons */}
                                             <div>
                                                 <label className="block text-[10px] text-[var(--color-text-muted)] mb-1">{t('detail.switchBranch')}</label>
-                                                <div className="flex gap-1 flex-wrap">
-                                                    <button
-                                                        onClick={() => handleSwitchBranch(project.base_branch)}
-                                                        disabled={!!switchingBranch || project.current_branch === project.base_branch}
-                                                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${project.current_branch === project.base_branch
-                                                            ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]'
-                                                            : 'bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40'
-                                                            }`}
-                                                    >
-                                                        BASE
-                                                    </button>
-                                                    <button
-                                                        onClick={() => handleSwitchBranch(project.test_branch)}
-                                                        disabled={!!switchingBranch || project.current_branch === project.test_branch}
-                                                        className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${project.current_branch === project.test_branch
-                                                            ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]'
-                                                            : 'bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40'
-                                                            }`}
-                                                    >
-                                                        TEST
-                                                    </button>
-                                                    <button
-                                                        onClick={() => handleSwitchBranch('HEAD')}
-                                                        disabled={!!switchingBranch}
-                                                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40 transition-colors"
-                                                    >
-                                                        HEAD
-                                                    </button>
-                                                </div>
-                                                {switchingBranch && (
-                                                    <span className="text-[10px] text-[var(--color-text-muted)] mt-1 block">{t('detail.switching')}</span>
-                                                )}
+                                                {(() => {
+                                                    const isProjectSwitching = switchingProjects.includes(project.path);
+                                                    const isProjectBusy = isProjectSwitching || busyGitKeys.has(normalizeGitProjectKey(project.path));
+                                                    return (
+                                                        <>
+                                                            <div className="flex gap-1 flex-wrap">
+                                                                <button
+                                                                    onClick={() => handleSwitchBranch(project.path, project.base_branch)}
+                                                                    disabled={isProjectBusy || project.current_branch === project.base_branch}
+                                                                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-50 ${project.current_branch === project.base_branch
+                                                                        ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]'
+                                                                        : 'bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40'
+                                                                        }`}
+                                                                >
+                                                                    BASE
+                                                                </button>
+                                                                <button
+                                                                    onClick={() => handleSwitchBranch(project.path, project.test_branch)}
+                                                                    disabled={isProjectBusy || !project.test_branch || project.current_branch === project.test_branch}
+                                                                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-50 ${project.current_branch === project.test_branch
+                                                                        ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]'
+                                                                        : 'bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40'
+                                                                        }`}
+                                                                >
+                                                                    TEST
+                                                                </button>
+                                                                <button
+                                                                    onClick={() => handleSwitchBranch(project.path, 'HEAD')}
+                                                                    disabled={isProjectBusy}
+                                                                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--color-bg-elevated)]/40 text-[var(--color-text-secondary)] active:bg-[var(--color-bg-elevated)]/40 transition-colors disabled:opacity-50"
+                                                                >
+                                                                    HEAD
+                                                                </button>
+                                                            </div>
+                                                            {isProjectSwitching && (
+                                                                <span className="text-[10px] text-[var(--color-text-muted)] mt-1 block">{t('detail.switching')}</span>
+                                                            )}
+                                                        </>
+                                                    );
+                                                })()}
                                             </div>
 
                                             {/* Git operations */}

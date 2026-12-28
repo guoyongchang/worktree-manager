@@ -109,15 +109,15 @@ interface WorktreeDetailProps {
   onOpenInEditor: (path: string, editor?: EditorType) => void;
   onOpenInTerminal: (path: string, terminal?: string) => void;
   onRevealInFinder: (path: string) => void;
-  onSwitchBranch: (projectPath: string, branch: string) => void;
+  onSwitchBranch: (projectPath: string, branch: string, options?: { reload?: boolean }) => Promise<void> | void;
   onArchive: () => void;
   onRestore: () => void;
   onDelete?: () => void;
   onAddProject?: () => void;
   onRemoveProject?: (name: string) => Promise<void>;
   onAddProjectToWorktree?: () => void;
-  onRefresh?: () => void;
-  onSilentRefresh?: () => void;
+  onRefresh?: () => void | Promise<unknown>;
+  onSilentRefresh?: () => void | Promise<unknown>;
   onOpenTerminalPanel?: (path: string) => void;
   error: string | null;
   onClearError: () => void;
@@ -936,19 +936,32 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
       })
       .filter(Boolean) as { proj: typeof projs[0]; targetBranch: string }[];
 
+    if (targets.length === 0) return;
+
     setSwitchingBranch(targets.map(t => t.proj.name));
 
-    await mapWithConcurrency(targets, GIT_BATCH_CONCURRENCY, async ({ proj, targetBranch }) => {
-      try {
-        await enqueueProjectGitAction(proj.path, 'switchBranch', () => onSwitchBranch(proj.path, targetBranch));
-      } catch (e: unknown) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        toast('error', t('detail.switchBranchFailed', { name: proj.name, branch: targetBranch, error: errMsg }));
+    try {
+      await mapWithConcurrency(targets, GIT_BATCH_CONCURRENCY, async ({ proj, targetBranch }) => {
+        try {
+          await enqueueProjectGitAction(
+            proj.path,
+            'switchBranch',
+            () => onSwitchBranch(proj.path, targetBranch, { reload: false }),
+          );
+        } catch (e: unknown) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          toast('error', t('detail.switchBranchFailed', { name: proj.name, branch: targetBranch, error: errMsg }));
+        }
+      });
+      if (onSilentRefresh) {
+        await onSilentRefresh();
+      } else if (onRefresh) {
+        await onRefresh();
       }
-    });
-    setSwitchingBranch([]);
-    onRefresh?.();
-  }, [mainWorkspace?.projects, onSwitchBranch, toast, t, onRefresh]);
+    } finally {
+      setSwitchingBranch([]);
+    }
+  }, [mainWorkspace?.projects, onSwitchBranch, toast, t, onSilentRefresh, onRefresh]);
 
   // Batch actions for main workspace (sync/pull/refresh via GitOperations refs)
   const [mainAction, setMainAction] = useState<'sync' | 'pull' | 'refresh' | null>(null);
@@ -1124,7 +1137,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         className="px-2 py-1.5 text-[var(--color-text-secondary)] hover:text-[var(--color-accent)] transition-colors disabled:opacity-50"
-                        disabled={mainAction !== null}
+                        disabled={mainAction !== null || switchingBranch.length > 0}
                         onClick={handleSyncAllBase}
                       >
                         {mainAction === 'sync' ? <SyncIcon className="w-3.5 h-3.5 animate-spin" /> : <SyncIcon className="w-3.5 h-3.5" />}
@@ -1139,7 +1152,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         className="px-2 py-1.5 text-[var(--color-text-secondary)] hover:text-[var(--color-accent)] transition-colors disabled:opacity-50 border-l border-[var(--color-border)]"
-                        disabled={mainAction !== null}
+                        disabled={mainAction !== null || switchingBranch.length > 0}
                         onClick={handlePullAllMain}
                       >
                         {mainAction === 'pull' ? <SyncIcon className="w-3.5 h-3.5 animate-spin" /> : <DownloadIcon className="w-3.5 h-3.5" />}
@@ -1154,7 +1167,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         className="px-2 py-1.5 text-[var(--color-text-secondary)] hover:text-[var(--color-accent)] transition-colors disabled:opacity-50 border-l border-[var(--color-border)]"
-                        disabled={mainAction !== null}
+                        disabled={mainAction !== null || switchingBranch.length > 0}
                         onClick={handleRefreshAllMain}
                       >
                         {mainAction === 'refresh' ? <RefreshIcon className="w-3.5 h-3.5 animate-spin" /> : <RefreshIcon className="w-3.5 h-3.5" />}
@@ -1168,8 +1181,8 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <button
-                          className={`px-3 py-1.5 text-xs font-medium transition-colors ${activeBranchTab === tab && branchCounts[tab] > 0 ? 'bg-[var(--color-accent)] text-white' : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-surface)]'} ${tab !== 'head' ? 'border-l border-[var(--color-border)]' : ''}`}
-                          disabled={switchingBranch.length > 0}
+                          className={`px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${activeBranchTab === tab && branchCounts[tab] > 0 ? 'bg-[var(--color-accent)] text-white' : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-surface)]'} ${tab !== 'head' ? 'border-l border-[var(--color-border)]' : ''}`}
+                          disabled={switchingBranch.length > 0 || mainAction !== null}
                           onClick={() => switchAllProjects(tab)}
                         >
                           {tab.toUpperCase()}{branchCounts[tab] > 0 && <span className="ml-1 opacity-70">({branchCounts[tab]})</span>}
@@ -1478,12 +1491,12 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                   const isGitBusy = isProjectGitBusyNow(projectPath);
 
                   const handleSwitchBranch = async (branch: string) => {
-                    if (isGitBusy) return;
-                    setSwitchingBranch([proj.name]);
+                    if (isGitBusy || mainAction !== null) return;
+                    setSwitchingBranch(prev => (prev.includes(proj.name) ? prev : [...prev, proj.name]));
                     try {
                       await enqueueProjectGitAction(projectPath, 'switchBranch', () => onSwitchBranch(projectPath, branch));
                     } finally {
-                      setSwitchingBranch([]);
+                      setSwitchingBranch(prev => prev.filter(name => name !== proj.name));
                     }
                   };
                   return (
@@ -1596,7 +1609,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                             variant={proj.current_branch === proj.base_branch ? 'default' : 'ghost'}
                             size="sm"
                             className="h-6 px-2 text-xs"
-                            disabled={isSwitching || isGitBusy || proj.current_branch === proj.base_branch}
+                            disabled={isSwitching || isGitBusy || mainAction !== null || proj.current_branch === proj.base_branch}
                             onClick={() => handleSwitchBranch(proj.base_branch)}
                           >
                             {proj.current_branch === proj.base_branch && <CheckIcon className="w-3 h-3 mr-1 text-[var(--color-success)]" />}
@@ -1606,7 +1619,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                             variant={proj.current_branch === proj.test_branch ? 'default' : 'ghost'}
                             size="sm"
                             className="h-6 px-2 text-xs"
-                            disabled={isSwitching || isGitBusy || proj.current_branch === proj.test_branch}
+                            disabled={isSwitching || isGitBusy || mainAction !== null || proj.current_branch === proj.test_branch}
                             onClick={() => handleSwitchBranch(proj.test_branch)}
                           >
                             {proj.current_branch === proj.test_branch && <CheckIcon className="w-3 h-3 mr-1 text-[var(--color-success)]" />}
@@ -1619,7 +1632,7 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                                   variant="ghost"
                                   size="sm"
                                   className="h-6 px-2 text-xs"
-                                  disabled={isSwitching || isGitBusy}
+                                  disabled={isSwitching || isGitBusy || mainAction !== null}
                                   onClick={() => handleSwitchBranch('HEAD')}
                                 >
                                   HEAD
@@ -2062,14 +2075,14 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                                 <button
                                   onClick={async () => {
                                     if (isProjectGitBusyNow(proj.path)) return;
-                                    setSwitchingBranch([proj.name]);
+                                    setSwitchingBranch(prev => (prev.includes(proj.name) ? prev : [...prev, proj.name]));
                                     try {
                                       await enqueueProjectGitAction(proj.path, 'switchBranch', () => onSwitchBranch(proj.path, targetBranch));
                                     } catch (e: unknown) {
                                       const errMsg = e instanceof Error ? e.message : String(e);
                                       toast('error', t('detail.switchBranchFailed', { name: proj.name, branch: targetBranch, error: errMsg }));
                                     } finally {
-                                      setSwitchingBranch([]);
+                                      setSwitchingBranch(prev => prev.filter(name => name !== proj.name));
                                     }
                                   }}
                                   disabled={switchingBranch.length > 0 || isProjectGitBusyNow(proj.path)}

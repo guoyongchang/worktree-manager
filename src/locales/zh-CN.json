@@ -976,6 +976,8 @@
   "git.opStatus": "读取变更...",
   "git.opSyncLocal": "同步本地状态...",
   "git.opQueued": "排队等待前一个 Git 操作完成...",
+  "git.switchingBranch": "正在切换分支...",
+  "git.opSwitchCheckout": "正在切换到 {{branch}}...",
   "git.opCancelling": "正在取消并恢复分支...",
   "git.queuedCount": "排队 +{{count}}",
   "git.cancelOperation": "取消",
