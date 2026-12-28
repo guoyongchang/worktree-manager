@@ -2,7 +2,7 @@ import { useEffect, useState, type FC } from 'react';
 import { useTranslation } from 'react-i18next';
 import { QRCodeSVG } from 'qrcode.react';
 
-import { getLastSharePort, isTauri } from '@/lib/backend';
+import { getLastSharePort } from '@/lib/backend';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -32,22 +32,8 @@ import {
   ShareIcon,
 } from '../Icons';
 
-// Windows 桌面端因 manifest 强制 requireAdministrator，必然以管理员权限运行。
-// 此时开启分享 = 把管理员级终端暴露给远程访问者，需在分享 UI 醒目警告。
-const RUNS_AS_ADMIN = isTauri() && /Windows/i.test(navigator.userAgent);
-
 // 分享口令最小长度，与后端校验保持一致。
 const MIN_SHARE_PASSWORD_LENGTH = 8;
-
-const AdminShareWarning: FC = () => {
-  const { t } = useTranslation();
-  return (
-    <div className="flex items-start gap-1.5 px-2 py-1.5 rounded bg-[var(--color-error)]/10 border border-[var(--color-error)]/30">
-      <span className="text-[var(--color-error)] text-xs leading-none mt-px shrink-0">⚠️</span>
-      <span className="text-[11px] leading-snug text-[var(--color-error)]">{t('share.adminWarning')}</span>
-    </div>
-  );
-};
 
 interface ShareBarProps {
   active: boolean;
@@ -235,7 +221,6 @@ export const ShareBar: FC<ShareBarProps> = ({
 
   return (
     <div className="px-3 py-2.5 border-t border-[var(--color-border)] space-y-1.5">
-      {RUNS_AS_ADMIN && <AdminShareWarning />}
       <div className="space-y-0.5">
         {hasNgrokToken && (
           <ExternalShareRow
@@ -489,7 +474,6 @@ const ShareConfigDialog: FC<{
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-4">
-          {RUNS_AS_ADMIN && <AdminShareWarning />}
           <div>
             <label className="block text-sm text-[var(--color-text-secondary)] mb-2">{t('share.port')}</label>
             <div className="flex gap-2">

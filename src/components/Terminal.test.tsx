@@ -230,4 +230,38 @@ describe('Terminal', () => {
       });
     });
   });
+
+  it('sanitizes ESC and 8-bit CSI from clipboard paste before forwarding to adapter.paste', async () => {
+    const { container } = render(<Terminal cwd="F:/repo" visible />);
+
+    await waitFor(() => {
+      expect(mockAdapter.onKeyEvent).toHaveBeenCalled();
+    });
+
+    const target = Array.from(container.querySelectorAll('div')).find(
+      (el) => el.style.padding === '4px 8px',
+    );
+    expect(target).toBeDefined();
+
+    const makePasteEvent = (text: string) => {
+      const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: {
+          getData: (type: string) => (type === 'text/plain' ? text : ''),
+        },
+      });
+      return event;
+    };
+
+    target!.dispatchEvent(makePasteEvent('line1\n\x1b[201~evil\x9b201~cmd'));
+    expect(mockAdapter.paste).toHaveBeenCalledWith('line1\n[201~evil201~cmd', {
+      forceBracketed: true,
+    });
+
+    mockAdapter.paste.mockClear();
+    target!.dispatchEvent(makePasteEvent('single\x1b[201~cmd\x9b0m'));
+    expect(mockAdapter.paste).toHaveBeenCalledWith('single[201~cmd0m', {
+      forceBracketed: false,
+    });
+  });
 });

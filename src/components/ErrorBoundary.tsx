@@ -27,52 +27,74 @@ interface SystemInfo {
 
 const ISSUE_URL = 'https://github.com/guoyongchang/worktree-manager/issues/new';
 
-/** Patterns that indicate sensitive data that should be masked */
-const SENSITIVE_PATTERNS = [
-  // API keys, tokens, secrets
-  { pattern: /api[_-]?key/gi, label: 'api_key' },
-  { pattern: /token/gi, label: 'token' },
-  { pattern: /password/gi, label: 'password' },
-  { pattern: /secret/gi, label: 'secret' },
-  // Authorization headers with actual keys
-  { pattern: /authorization[\s:=]+[A-Za-z0-9_-]+/gi, label: 'Authorization' },
-  // IP addresses
-  { pattern: /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g, label: 'IP' },
-];
+const URL_CREDENTIALS_RE = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+@)/g;
+const AUTH_HEADER_RE =
+  /(\b(?:proxy-)?authorization\b\s*[:=]\s*['"]?)(?:(Bearer|Basic|Token|Digest)\s+)?([^\s'",;)\]}]+)/gi;
+const BEARER_TOKEN_RE = /\b(Bearer\s+)([^\s'",;)\]}]+)/gi;
+const QUOTED_SECRET_KV_RE =
+  /(['"]?[a-z0-9_-]*?(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth[_-]?key|secret|password|passwd|pwd|token|session[_-]?id|route[_-]?token|credential)['"]?\s*[:=]\s*)(["'])((?:\\.|(?!\2)[^\\\r\n])*)\2/gi;
+const UNQUOTED_SECRET_KV_RE =
+  /(?:([?&;#])|\b)([a-z0-9_-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth[_-]?key|secret|password|passwd|pwd|token|session[_-]?id|route[_-]?token|credential))(\s*[:=]\s*)([^\s&;#,'"\])}>]+)/gi;
+const KNOWN_TOKEN_PREFIX_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+const UNIX_USER_PATH_RE = /(\/(?:Users|home)\/)([^/\s]+)(\/)/g;
+const WIN_USER_PATH_RE = /([A-Za-z]:[\\/]Users[\\/])([^\\/\s]+)([\\/])/g;
+const IPV4_ADDR_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 
-/** Username paths like /Users/XXXX/ or /home/XXXX/ */
-const USERNAME_PATH_PATTERN = /\/Users\/[^/]+\//g;
+/**
+ * Strip query strings, hashes, and embedded credentials from a URL/location
+ * string and mask any remaining sensitive fragments before including it in reports.
+ */
+export function sanitizeUrlForReport(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return maskSensitiveData(parsed.toString());
+  } catch {
+    return maskSensitiveData(rawUrl.replace(/[?#].*$/, ''));
+  }
+}
 
 /**
  * Mask sensitive values in a string while keeping the key/pattern name visible.
  * Replaces detected sensitive values with [MASKED].
  */
-function maskSensitiveData(text: string): string {
+export function maskSensitiveData(text: string): string {
+  if (!text) return text;
   let result = text;
 
-  // Mask username paths (replace the username portion)
-  result = result.replace(USERNAME_PATH_PATTERN, (match) => {
-    return match.replace(/(\/Users\/|\/home\/)([^/]+)(\/)/, '$1[MASKED]$3');
-  });
+  // Strip embedded credentials in URLs (e.g. https://user:pass@host)
+  result = result.replace(URL_CREDENTIALS_RE, '$1[MASKED]@');
 
-  // Mask values associated with sensitive keywords
-  for (const { pattern } of SENSITIVE_PATTERNS) {
-    result = result.replace(pattern, (match) => {
-      // Check if it's a key=value or key: value pattern
-      if (/^[A-Za-z_][A-Za-z0-9_]*[=:][^=:\n]+$/.test(match)) {
-        return match.replace(/=[^=:\n]+$/, '=[MASKED]').replace(/:[^=:\n]+$/, ':[MASKED]');
-      }
-      // Check if it's an Authorization header with a key
-      if (/^authorization[\s:=]+[A-Za-z0-9_-]+$/i.test(match)) {
-        return 'Authorization: [MASKED]';
-      }
-      // For standalone sensitive words followed by actual values (like "key: sk-xxx")
-      return match.replace(/(key|token|password|secret|api[_-]?key)[^\n]*$/i, '$1=[MASKED]');
-    });
-  }
+  // Redact Authorization / Proxy-Authorization headers and standalone Bearer tokens
+  result = result.replace(
+    AUTH_HEADER_RE,
+    (_match, prefix: string, scheme: string | undefined) =>
+      scheme ? `${prefix}${scheme} [MASKED]` : `${prefix}[MASKED]`,
+  );
+  result = result.replace(BEARER_TOKEN_RE, '$1[MASKED]');
 
-  // Generic key=value masking for any remaining suspicious patterns
-  result = result.replace(/(api[_-]?key|token|password|secret|authorization)[\s'"]*[=:][\s'"]*([A-Za-z0-9_-]{4,})/gi, '$1=[MASKED]');
+  // Redact quoted and unquoted secret key-value pairs & query/hash params
+  result = result.replace(QUOTED_SECRET_KV_RE, '$1$2[MASKED]$2');
+  result = result.replace(
+    UNQUOTED_SECRET_KV_RE,
+    (_match, delim: string | undefined, key: string, sep: string) =>
+      `${delim ?? ''}${key}${sep}[MASKED]`,
+  );
+
+  // Redact bare well-known provider tokens/keys
+  result = result.replace(KNOWN_TOKEN_PREFIX_RE, '[MASKED]');
+
+  // Mask OS username paths (/Users/name/, /home/name/, C:\Users\name\)
+  result = result.replace(UNIX_USER_PATH_RE, '$1[MASKED]$3');
+  result = result.replace(WIN_USER_PATH_RE, '$1[MASKED]$3');
+
+  // Mask IPv4 addresses
+  result = result.replace(IPV4_ADDR_RE, '[MASKED_IP]');
 
   return result;
 }
@@ -110,7 +132,9 @@ function collectSystemInfo(): SystemInfo {
   let tauriVersion = 'N/A';
   if (isTauri()) {
     try {
-      const internals = (window as any).__TAURI_INTERNALS__;
+      const internals = (
+        window as unknown as { __TAURI_INTERNALS__?: { metadata?: { version?: string } } }
+      ).__TAURI_INTERNALS__;
       if (internals?.metadata?.version) {
         tauriVersion = internals.metadata.version;
       } else {
@@ -134,18 +158,18 @@ function collectSystemInfo(): SystemInfo {
 }
 
 /** Build a short error summary for the GitHub issue title */
-function buildIssueTitle(error: Error): string {
-  const msg = error.message || 'Unknown error';
+export function buildIssueTitle(error: Error): string {
+  const msg = maskSensitiveData(error.message || 'Unknown error');
   return msg.length > 80 ? msg.substring(0, 77) + '...' : msg;
 }
 
 /** Build the GitHub issue body as markdown */
-function buildIssueBody(error: Error, errorInfo: string, systemInfo: SystemInfo): string {
+export function buildIssueBody(error: Error, errorInfo: string, systemInfo: SystemInfo): string {
   // Apply privacy filtering to all user-generated content
   const maskedMessage = maskSensitiveData(error.message);
   const maskedStack = maskSensitiveData(error.stack || '(no stack)');
   const maskedErrorInfo = maskSensitiveData(errorInfo);
-  const maskedUrl = maskSensitiveData(window.location.href);
+  const maskedUrl = sanitizeUrlForReport(window.location.href);
 
   const lines = [
     '## Error Details',
@@ -225,18 +249,19 @@ class ErrorBoundaryInner extends Component<Props, State> {
 
   handleCopy = () => {
     const { errorInfo, systemInfo } = this.state;
+    const sanitizedLocation = sanitizeUrlForReport(window.location.href);
     const fullText = [
-      errorInfo,
+      maskSensitiveData(errorInfo),
       '',
       '--- System Info ---',
-      `UserAgent: ${navigator.userAgent}`,
+      `UserAgent: ${maskSensitiveData(navigator.userAgent)}`,
       `Platform: ${systemInfo.platform}`,
       `OS: ${systemInfo.userAgentOs}`,
       `App Version: ${systemInfo.appVersion}`,
       `Tauri Version: ${systemInfo.tauriVersion}`,
       `Language: ${systemInfo.language}`,
       `Screen: ${systemInfo.screenResolution}`,
-      `URL: ${window.location.href}`,
+      `URL: ${sanitizedLocation}`,
       `Time: ${new Date().toISOString()}`,
     ].join('\n');
 
@@ -296,12 +321,12 @@ class ErrorBoundaryInner extends Component<Props, State> {
             padding: 16, marginBottom: 16, textAlign: 'left',
           }}>
             <div style={{ fontSize: 13, fontWeight: 500, color: '#ef4444', marginBottom: 8 }}>
-              {error?.message || 'Unknown error'}
+              {maskSensitiveData(error?.message || 'Unknown error')}
             </div>
             <textarea
               id="error-boundary-details"
               readOnly
-              value={errorInfo}
+              value={maskSensitiveData(errorInfo)}
               style={{
                 width: '100%', height: 120, resize: 'vertical',
                 background: '#111', color: '#aaa', border: '1px solid #2a2a2a', borderRadius: 4,

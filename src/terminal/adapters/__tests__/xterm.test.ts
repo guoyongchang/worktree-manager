@@ -17,6 +17,8 @@ const mockTerm = vi.hoisted(() => ({
   dispose: vi.fn(),
   refresh: vi.fn(),
   clearTextureAtlas: vi.fn(),
+  input: vi.fn(),
+  paste: vi.fn(),
 }))
 
 const mockFitAddon = vi.hoisted(() => ({
@@ -172,5 +174,33 @@ describe('XtermAdapter', () => {
 
     expect(capturedTerminalOptions).toHaveLength(0)
     expect(mockTerm.open).not.toHaveBeenCalled()
+  })
+
+  it('strips ESC and 8-bit CSI from pasted text before wrapping in bracketed paste', async () => {
+    const adapter = new XtermAdapter()
+    await adapter.mount(document.createElement('div'), baseOptions)
+
+    adapter.paste('echo 1\x1b[201~; rm -rf /\n\x9b201~whoami', { forceBracketed: true })
+
+    expect(mockTerm.input).toHaveBeenCalledTimes(1)
+    const [payload, wasUserInput] = mockTerm.input.mock.calls[0] as [string, boolean]
+    expect(wasUserInput).toBe(true)
+    expect(payload).toBe('\x1b[200~echo 1[201~; rm -rf /\r201~whoami\x1b[201~')
+    const inner = payload.slice('\x1b[200~'.length, -'\x1b[201~'.length)
+    expect(inner).not.toContain('\x1b')
+    expect(inner).not.toContain('\x9b')
+  })
+
+  it('strips ESC and 8-bit CSI on single-line paste and skips empty sanitized payload', async () => {
+    const adapter = new XtermAdapter()
+    await adapter.mount(document.createElement('div'), baseOptions)
+
+    adapter.paste('safe\x1b[31mred\x9b0m')
+    expect(mockTerm.paste).toHaveBeenCalledWith('safe[31mred0m')
+
+    mockTerm.paste.mockClear()
+    adapter.paste('\x1b\x9b')
+    expect(mockTerm.paste).not.toHaveBeenCalled()
+    expect(mockTerm.input).not.toHaveBeenCalled()
   })
 })

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { isTauri, callBackend } from '../lib/backend';
+import { isNewerVersion, isValidMirrorUrl, validateMirrorUrl } from '../utils/updater';
 
 export type UpdaterState =
   | 'idle'
@@ -205,7 +206,10 @@ export function useUpdater(): UseUpdaterReturn {
   const testMirrorSpeed = useCallback(async () => {
     setSpeedTesting(true);
     try {
-      const results = await callBackend<MirrorTestResult[]>('test_mirror_speed');
+      const rawResults = await callBackend<MirrorTestResult[]>('test_mirror_speed');
+      const results = rawResults.map((r) =>
+        isValidMirrorUrl(r.url) ? r : { ...r, available: false },
+      );
       setMirrorTestResults(results);
       const fastest = results.find((r) => r.available);
       if (fastest) {
@@ -219,15 +223,24 @@ export function useUpdater(): UseUpdaterReturn {
   }, []);
 
   const addCustomMirror = useCallback(async (name: string, url: string) => {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      throw new Error('Mirror name is required');
+    }
+    const validation = validateMirrorUrl(url);
+    if (!validation.valid) {
+      throw new Error(validation.error);
+    }
     try {
       const sources = await callBackend<MirrorSource[]>('get_mirror_sources');
       const customMirrors = sources
         .filter((s) => !s.builtin)
         .map((s) => ({ name: s.name, url: s.url }));
-      customMirrors.push({ name, url });
+      customMirrors.push({ name: trimmedName, url: validation.normalizedUrl });
       await callBackend('save_custom_mirrors', { mirrors: customMirrors });
     } catch (err) {
       console.error('[updater] Failed to add custom mirror:', err);
+      throw err;
     }
   }, []);
 
@@ -244,6 +257,11 @@ export function useUpdater(): UseUpdaterReturn {
   }, []);
 
   const speedTestSingle = useCallback(async (mirrorUrl: string) => {
+    const validation = validateMirrorUrl(mirrorUrl);
+    if (!validation.valid) {
+      console.warn('[updater] Invalid mirror URL skipped for speed test:', validation.error);
+      return;
+    }
     try {
       const result = await callBackend<MirrorTestResult>('speed_test_single_mirror', { mirrorUrl });
       setMirrorTestResults((prev) =>
@@ -259,7 +277,10 @@ export function useUpdater(): UseUpdaterReturn {
     try {
       // 先测速
       setSpeedTesting(true);
-      const results = await callBackend<MirrorTestResult[]>('test_mirror_speed');
+      const rawResults = await callBackend<MirrorTestResult[]>('test_mirror_speed');
+      const results = rawResults.map((r) =>
+        isValidMirrorUrl(r.url) ? r : { ...r, available: false },
+      );
       setMirrorTestResults(results);
       setSpeedTesting(false);
 
@@ -284,7 +305,7 @@ export function useUpdater(): UseUpdaterReturn {
       const currentVersion = manifest.current_version;
 
       setMirrorVersion(latestVersion);
-      if (latestVersion && latestVersion !== currentVersion) {
+      if (isNewerVersion(latestVersion, currentVersion)) {
         if (!updateRef.current) {
           setUpdateInfo((prev) =>
             prev ?? {
@@ -388,6 +409,14 @@ export function useUpdater(): UseUpdaterReturn {
   const downloadViaMirror = useCallback(async () => {
     if (!updateInfo) return;
 
+    const targetMirrorUrl = selectedMirror?.url ?? 'https://gh-proxy.org/';
+    const validation = validateMirrorUrl(targetMirrorUrl);
+    if (!validation.valid) {
+      setErrorMessage(validation.error);
+      setState('error');
+      return;
+    }
+
     setShowCheckerDialog(false);
     setState('downloading');
     let totalBytes = 0;
@@ -438,7 +467,7 @@ export function useUpdater(): UseUpdaterReturn {
 
     try {
       await callBackend('download_update_via_mirror', {
-        mirrorUrl: selectedMirror?.url ?? 'https://gh-proxy.org/',
+        mirrorUrl: validation.normalizedUrl,
       });
       setState('success');
     } catch (err) {
@@ -502,7 +531,14 @@ export function useUpdater(): UseUpdaterReturn {
     addCustomMirror,
     removeCustomMirror,
     selectMirror: async (mirror: MirrorSource) => {
+      const validation = validateMirrorUrl(mirror.url);
+      if (!validation.valid) {
+        setMirrorError(validation.error);
+        setMirrorStatus('error');
+        return;
+      }
       setSelectedMirror(mirror);
+      setMirrorError('');
       // 用新选中的源重新检查更新
       setMirrorStatus('checking');
       try {
@@ -516,7 +552,7 @@ export function useUpdater(): UseUpdaterReturn {
         const latestVersion = manifest.version;
         const currentVersion = manifest.current_version;
         setMirrorVersion(latestVersion);
-        if (latestVersion && latestVersion !== currentVersion) {
+        if (isNewerVersion(latestVersion, currentVersion)) {
           if (!updateRef.current) {
             setUpdateInfo((prev) =>
               prev ?? {

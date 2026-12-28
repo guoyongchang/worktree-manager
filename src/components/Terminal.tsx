@@ -9,6 +9,13 @@ import { copyText } from '../lib/clipboard';
 import { TerminalRegistry } from '../terminal';
 import type { TerminalAdapter, Disposable, SearchOptions } from '../terminal';
 
+const ESC_CHAR = '\x1b';
+const CSI_CHAR = '\x9b';
+
+function sanitizePastedText(text: string): string {
+  return text.split(ESC_CHAR).join('').split(CSI_CHAR).join('');
+}
+
 function writeToPty(sessionId: string, data: string) {
   if (!isTauri()) {
     getWebSocketManager().writePty(sessionId, data);
@@ -313,7 +320,9 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
 
   const sendPastedText = useCallback((text: string, source: 'clipboard-event' | 'fallback' | 'menu' = 'clipboard-event') => {
     if (!text) return;
-    const normalizedText = text.replace(/\r\n?/g, '\n');
+    const sanitizedText = sanitizePastedText(text);
+    if (!sanitizedText) return;
+    const normalizedText = sanitizedText.replace(/\r\n?/g, '\n');
     const recentFallbackPaste = recentFallbackPasteRef.current;
     if (
       source === 'clipboard-event' &&
@@ -329,13 +338,13 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
     } else if (recentFallbackPaste && Date.now() - recentFallbackPaste.timestamp >= 150) {
       recentFallbackPasteRef.current = null;
     }
-    const isMultiline = /[\r\n]/.test(text);
+    const isMultiline = /[\r\n]/.test(sanitizedText);
     if (adapterRef.current) {
-      adapterRef.current.paste(text, { forceBracketed: isMultiline });
+      adapterRef.current.paste(sanitizedText, { forceBracketed: isMultiline });
     } else {
       const fallback = isMultiline
-        ? `\x1b[200~${text.replace(/\r\n|\r|\n/g, '\r')}\x1b[201~`
-        : text;
+        ? `\x1b[200~${sanitizedText.replace(/\r\n|\r|\n/g, '\r')}\x1b[201~`
+        : sanitizedText;
       writeToPty(sessionIdRef.current, fallback);
     }
     adapterRef.current?.focus();

@@ -12,30 +12,13 @@
   <meta name="apple-mobile-web-app-title" content="Worktree" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#0f172a" />
-  <script>
-    (function(){var t=localStorage.getItem('theme');if(t)document.documentElement.setAttribute('data-theme',t)})();
-  </script>
+  <script src="/theme-init.js"></script>
   <title>Worktree Manager</title>
 </head>
 
 <body>
   <div id="root"></div>
-  <script>
-    window.onerror = function (msg, url, line, col, err) {
-      var el = document.getElementById('root');
-      if (el && !el.hasChildNodes()) {
-        el.style.cssText = 'padding:1rem;font-family:monospace;color:#ef4444;white-space:pre-wrap';
-        el.textContent = msg + '\n  at ' + url + ':' + line + ':' + col;
-      }
-    };
-    window.addEventListener('unhandledrejection', function (e) {
-      var el = document.getElementById('root');
-      if (el && !el.hasChildNodes()) {
-        el.style.cssText = 'padding:1rem;font-family:monospace;color:#ef4444;white-space:pre-wrap';
-        el.textContent = 'Unhandled rejection: ' + (e.reason && e.reason.message || e.reason || e);
-      }
-    });
-  </script>
+  <script src="/boot-error-handler.js"></script>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 

@@ -53,6 +53,105 @@ const ROUTE_STORAGE_KEY = 'wm_tunnel_route';
 const ROUTE_PREFERENCE_KEY = 'wm_tunnel_peer_preference';
 const AUTO_ROUTE_PREFERENCE = 'auto';
 const ROUTE_SELECTION_ORIGIN = 'https://tunnel.kirov-opensource.com';
+const TRUSTED_TUNNEL_DOMAIN = 'kirov-opensource.com';
+
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+export function isValidTunnelUrl(rawUrl: string, expectedProtocol: 'https:' | 'wss:'): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl || /\s/.test(rawUrl)) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== expectedProtocol) {
+    return false;
+  }
+
+  const afterScheme = rawUrl.slice(`${expectedProtocol}//`.length);
+  const authority = afterScheme.split(/[/?#]/)[0] ?? '';
+  if (parsed.username !== '' || parsed.password !== '' || authority.includes('@')) {
+    return false;
+  }
+
+  if (parsed.search !== '' || parsed.hash !== '') {
+    return false;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost || rawHost.endsWith('.')) {
+    return false;
+  }
+
+  // Reject IPv6 and IPv4 literals (WHATWG URL normalizes hex/octal/integer IPv4 to dotted-quad)
+  if (
+    rawHost.startsWith('[') ||
+    rawHost.includes(':') ||
+    IPV4_LITERAL_RE.test(rawHost) ||
+    /^\d+$/.test(rawHost) ||
+    /^0x[0-9a-f]+$/i.test(rawHost)
+  ) {
+    return false;
+  }
+
+  // Reject localhost / private / internal hostnames
+  if (
+    rawHost === 'localhost' ||
+    rawHost.endsWith('.localhost') ||
+    rawHost === 'local' ||
+    rawHost.endsWith('.local') ||
+    rawHost === 'internal' ||
+    rawHost.endsWith('.internal')
+  ) {
+    return false;
+  }
+
+  const isTrustedDomain =
+    rawHost === TRUSTED_TUNNEL_DOMAIN || rawHost.endsWith(`.${TRUSTED_TUNNEL_DOMAIN}`);
+  const matchesWindowOrigin =
+    window.location.protocol === 'https:' && parsed.host === window.location.host;
+
+  return isTrustedDomain || matchesWindowOrigin;
+}
+
+export function isValidPeerCandidate(peer: unknown): peer is PeerCandidate {
+  if (!peer || typeof peer !== 'object') return false;
+  const candidate = peer as Partial<PeerCandidate>;
+  return (
+    typeof candidate.id === 'string' &&
+    candidate.id.length > 0 &&
+    typeof candidate.public_base_url === 'string' &&
+    isValidTunnelUrl(candidate.public_base_url, 'https:') &&
+    typeof candidate.public_ws_url === 'string' &&
+    isValidTunnelUrl(candidate.public_ws_url, 'wss:') &&
+    typeof candidate.probe_url === 'string' &&
+    isValidTunnelUrl(candidate.probe_url, 'https:')
+  );
+}
+
+export function isValidSelectedTunnelRoute(route: unknown): route is SelectedTunnelRoute {
+  if (!route || typeof route !== 'object') return false;
+  const candidate = route as Partial<SelectedTunnelRoute>;
+  return (
+    typeof candidate.subdomain === 'string' &&
+    candidate.subdomain.length > 0 &&
+    typeof candidate.selected_peer_id === 'string' &&
+    candidate.selected_peer_id.length > 0 &&
+    typeof candidate.route_token === 'string' &&
+    candidate.route_token.length > 0 &&
+    typeof candidate.expires_at === 'number' &&
+    Number.isFinite(candidate.expires_at) &&
+    typeof candidate.api_base_url === 'string' &&
+    isValidTunnelUrl(candidate.api_base_url, 'https:') &&
+    typeof candidate.ws_base_url === 'string' &&
+    isValidTunnelUrl(candidate.ws_base_url, 'wss:')
+  );
+}
 
 export function shouldUseTunnelRouteSelection(): boolean {
   return window.location.origin === ROUTE_SELECTION_ORIGIN;
@@ -102,6 +201,10 @@ export function selectBestMeasuredPeer(
 }
 
 export function setTunnelRoute(route: SelectedTunnelRoute): void {
+  if (!isValidSelectedTunnelRoute(route)) {
+    clearTunnelRoute();
+    return;
+  }
   currentRoute = route;
   sessionStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify(route));
 }
@@ -110,6 +213,7 @@ export function getTunnelRoute(): SelectedTunnelRoute | null {
   const subdomain = getSubdomain();
   if (
     currentRoute
+    && isValidSelectedTunnelRoute(currentRoute)
     && currentRoute.expires_at > Date.now()
     && (!subdomain || currentRoute.subdomain === subdomain)
   ) {
@@ -120,8 +224,12 @@ export function getTunnelRoute(): SelectedTunnelRoute | null {
   const raw = sessionStorage.getItem(ROUTE_STORAGE_KEY);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as SelectedTunnelRoute;
-    if (parsed.expires_at <= Date.now() || (subdomain && parsed.subdomain !== subdomain)) {
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isValidSelectedTunnelRoute(parsed)
+      || parsed.expires_at <= Date.now()
+      || (subdomain && parsed.subdomain !== subdomain)
+    ) {
       clearTunnelRoute();
       return null;
     }
@@ -174,6 +282,9 @@ async function probePeerLatency(
   routeToken: string,
   sampleIndex = 0,
 ): Promise<number | null> {
+  if (!isValidTunnelUrl(peer.probe_url, 'https:')) {
+    return null;
+  }
   const t0 = performance.now();
   try {
     const url = `${peer.probe_url}?route_session_id=${encodeURIComponent(routeSessionId)}&sample=${sampleIndex}`;
@@ -204,9 +315,11 @@ export async function measurePeerMedianLatency(
   sampleCount = 5,
 ): Promise<TunnelRouteOption> {
   const samples: number[] = [];
-  for (let i = 0; i < sampleCount; i += 1) {
-    const sample = await probePeerLatency(peer, routeSessionId, routeToken, i);
-    if (sample != null) samples.push(Math.round(sample));
+  if (isValidPeerCandidate(peer)) {
+    for (let i = 0; i < sampleCount; i += 1) {
+      const sample = await probePeerLatency(peer, routeSessionId, routeToken, i);
+      if (sample != null) samples.push(Math.round(sample));
+    }
   }
 
   return {
@@ -231,8 +344,11 @@ export async function discoverTunnelRoutes(sampleCount = 5): Promise<TunnelRoute
     if (!candidatesRes.ok) return null;
 
     const candidates = await candidatesRes.json() as RouteCandidatesResponse;
+    const validPeers = Array.isArray(candidates.peers)
+      ? candidates.peers.filter((peer) => isValidPeerCandidate(peer))
+      : [];
     const options = await Promise.all(
-      candidates.peers.map((peer) => measurePeerMedianLatency(
+      validPeers.map((peer) => measurePeerMedianLatency(
         peer,
         candidates.route_session_id,
         candidates.route_token,
@@ -272,13 +388,20 @@ export async function selectTunnelRoute(
   const sessionId = sessionStorage.getItem('wm_session_id') || '';
   const manualPeerId = peerId !== AUTO_ROUTE_PREFERENCE ? peerId : null;
   const selectedOption = manualPeerId
-    ? discovery.options.find((option) => option.peer.id === manualPeerId && option.reachable)
+    ? discovery.options.find(
+        (option) =>
+          option.peer.id === manualPeerId &&
+          option.reachable &&
+          isValidPeerCandidate(option.peer),
+      )
     : null;
   if (manualPeerId && !selectedOption) return null;
 
   const measurements = manualPeerId && selectedOption
     ? [measurementForOption(selectedOption)]
-    : discovery.options.filter((option) => option.reachable).map(measurementForOption);
+    : discovery.options
+        .filter((option) => option.reachable && isValidPeerCandidate(option.peer))
+        .map(measurementForOption);
   if (measurements.length === 0) return null;
 
   try {
@@ -299,11 +422,23 @@ export async function selectTunnelRoute(
     if (!selectRes.ok) return null;
 
     const selected = await selectRes.json() as SelectRouteResponse;
+    if (
+      typeof selected.expires_in_secs !== 'number' ||
+      !Number.isFinite(selected.expires_in_secs) ||
+      selected.expires_in_secs <= 0
+    ) {
+      return null;
+    }
+
     const route: SelectedTunnelRoute = {
       ...selected,
       subdomain: discovery.subdomain,
       expires_at: Date.now() + selected.expires_in_secs * 1000,
     };
+    if (!isValidSelectedTunnelRoute(route)) {
+      return null;
+    }
+
     setTunnelRoute(route);
     setRoutePreference(peerId);
     return route;

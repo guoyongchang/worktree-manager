@@ -30,6 +30,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import type { UpdateInfo, ChannelStatus, MirrorTestResult, MirrorSource } from '@/hooks/useUpdater';
+import { isValidMirrorUrl, validateMirrorUrl } from '@/utils/updater';
 
 // --- Simple Markdown Renderer (reused from UpdaterDialogs) ---
 
@@ -238,17 +239,26 @@ const MirrorListPanel: FC<MirrorListPanelProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
+  const [mirrorUrlError, setMirrorUrlError] = useState<string | null>(null);
   const [testingMirrors, setTestingMirrors] = useState<Set<string>>(new Set());
 
   const handleAdd = async () => {
     const name = newName.trim();
-    let url = newUrl.trim();
-    if (!name || !url) return;
-    if (!url.endsWith('/')) url += '/';
-    await onAddCustomMirror(name, url);
-    setNewName('');
-    setNewUrl('');
-    onTestSpeed();
+    const validation = validateMirrorUrl(newUrl);
+    if (!name || !newUrl.trim()) return;
+    if (!validation.valid) {
+      setMirrorUrlError(validation.error);
+      return;
+    }
+    setMirrorUrlError(null);
+    try {
+      await onAddCustomMirror(name, validation.normalizedUrl);
+      setNewName('');
+      setNewUrl('');
+      onTestSpeed();
+    } catch (err) {
+      setMirrorUrlError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -274,65 +284,68 @@ const MirrorListPanel: FC<MirrorListPanelProps> = ({
 
       {expanded && (
         <div className="mt-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border)]/50 p-2 space-y-1">
-          {results.map((r) => (
-            <div
-              key={r.name}
-              role={r.available ? 'button' : undefined}
-              tabIndex={r.available ? 0 : undefined}
-              className={`flex items-center justify-between text-[11px] px-2 py-1 rounded ${
-                selectedMirror?.url === r.url
-                  ? 'bg-emerald-500/10 border border-emerald-500/20'
-                  : r.available ? 'hover:bg-[var(--color-bg-elevated)]/50 cursor-pointer' : 'opacity-60'
-              }`}
-              onClick={() => r.available && onSelectMirror({ name: r.name, url: r.url, builtin: true })}
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <span className={`w-1.5 h-1.5 rounded-full ${r.available ? 'bg-[var(--color-success)]' : 'bg-[var(--color-error)]'}`} />
-                <span className="text-[var(--color-text-secondary)] truncate">{r.name}</span>
-              </span>
-              <span className="flex items-center gap-2 shrink-0">
-                {r.available ? (
-                  <>
-                    {r.speed_mbps > 0 ? (
-                      <span className="text-[var(--color-success)]">{r.speed_mbps} MB/s</span>
-                    ) : (
-                      <span className="text-[var(--color-text-muted)]">{r.ping_ms}ms</span>
-                    )}
-                    {testingMirrors.has(r.url) ? (
-                      <Loader2 className="w-3 h-3 text-[var(--color-success)] animate-spin" />
-                    ) : (
-                      <TooltipProvider delayDuration={300}>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button
-                              type="button"
-                              className="text-[var(--color-text-muted)] hover:text-[var(--color-success)] transition-colors"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setTestingMirrors((prev) => new Set(prev).add(r.url));
-                                onSpeedTestSingle(r.url).finally(() =>
-                                  setTestingMirrors((prev) => {
-                                    const next = new Set(prev);
-                                    next.delete(r.url);
-                                    return next;
-                                  }),
-                                );
-                              }}
-                            >
-                              <Gauge className="w-3 h-3" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">{t('updater.retest')}</TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                    )}
-                  </>
-                ) : (
-                  <span className="text-[var(--color-error)]">{t('updater.mirrorUnavailable')}</span>
-                )}
-              </span>
-            </div>
-          ))}
+          {results.map((r) => {
+            const selectable = r.available && isValidMirrorUrl(r.url);
+            return (
+              <div
+                key={r.name}
+                role={selectable ? 'button' : undefined}
+                tabIndex={selectable ? 0 : undefined}
+                className={`flex items-center justify-between text-[11px] px-2 py-1 rounded ${
+                  selectedMirror?.url === r.url
+                    ? 'bg-emerald-500/10 border border-emerald-500/20'
+                    : selectable ? 'hover:bg-[var(--color-bg-elevated)]/50 cursor-pointer' : 'opacity-60'
+                }`}
+                onClick={() => selectable && onSelectMirror({ name: r.name, url: r.url, builtin: true })}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <span className={`w-1.5 h-1.5 rounded-full ${selectable ? 'bg-[var(--color-success)]' : 'bg-[var(--color-error)]'}`} />
+                  <span className="text-[var(--color-text-secondary)] truncate">{r.name}</span>
+                </span>
+                <span className="flex items-center gap-2 shrink-0">
+                  {selectable ? (
+                    <>
+                      {r.speed_mbps > 0 ? (
+                        <span className="text-[var(--color-success)]">{r.speed_mbps} MB/s</span>
+                      ) : (
+                        <span className="text-[var(--color-text-muted)]">{r.ping_ms}ms</span>
+                      )}
+                      {testingMirrors.has(r.url) ? (
+                        <Loader2 className="w-3 h-3 text-[var(--color-success)] animate-spin" />
+                      ) : (
+                        <TooltipProvider delayDuration={300}>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                className="text-[var(--color-text-muted)] hover:text-[var(--color-success)] transition-colors"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setTestingMirrors((prev) => new Set(prev).add(r.url));
+                                  onSpeedTestSingle(r.url).finally(() =>
+                                    setTestingMirrors((prev) => {
+                                      const next = new Set(prev);
+                                      next.delete(r.url);
+                                      return next;
+                                    }),
+                                  );
+                                }}
+                              >
+                                <Gauge className="w-3 h-3" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top">{t('updater.retest')}</TooltipContent>
+                          </Tooltip>
+                        </TooltipProvider>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-[var(--color-error)]">{t('updater.mirrorUnavailable')}</span>
+                  )}
+                </span>
+              </div>
+            );
+          })}
 
           {results.length === 0 && !speedTesting && (
             <div className="text-[11px] text-[var(--color-text-muted)] text-center py-2">
@@ -370,11 +383,15 @@ const MirrorListPanel: FC<MirrorListPanelProps> = ({
                 className="h-6 text-[11px] flex-[2] min-w-0"
                 placeholder={t('updater.mirrorUrl')}
                 value={newUrl}
-                onChange={(e) => setNewUrl(e.target.value)}
+                onChange={(e) => {
+                  setNewUrl(e.target.value);
+                  if (mirrorUrlError) setMirrorUrlError(null);
+                }}
               />
               <Button
                 variant="ghost"
                 size="sm"
+                aria-label={t('updater.addMirror')}
                 className="h-6 w-6 p-0 shrink-0"
                 onClick={handleAdd}
                 disabled={!newName.trim() || !newUrl.trim()}
@@ -382,6 +399,11 @@ const MirrorListPanel: FC<MirrorListPanelProps> = ({
                 <Plus className="w-3 h-3" />
               </Button>
             </div>
+            {mirrorUrlError && (
+              <p role="alert" className="text-[10px] text-[var(--color-error)] mt-1">
+                {mirrorUrlError}
+              </p>
+            )}
           </div>
         </div>
       )}

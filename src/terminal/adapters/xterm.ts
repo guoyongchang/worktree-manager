@@ -75,6 +75,13 @@ async function waitForTerminalFonts(
   }
 }
 
+const ESC_CHAR = '\x1b'
+const CSI_CHAR = '\x9b'
+
+export function sanitizePastedText(data: string): string {
+  return data.split(ESC_CHAR).join('').split(CSI_CHAR).join('')
+}
+
 export class XtermAdapter implements TerminalAdapter {
   private term: Terminal | null = null
   private fitAddon: FitAddon | null = null
@@ -215,14 +222,16 @@ export class XtermAdapter implements TerminalAdapter {
 
   paste(data: string, options?: TerminalPasteOptions): void {
     if (!this.term) return
+    const sanitized = sanitizePastedText(data)
+    if (!sanitized) return
 
     if (options?.forceBracketed) {
-      const normalized = data.replace(/\r\n|\r|\n/g, '\r')
+      const normalized = sanitized.replace(/\r\n|\r|\n/g, '\r')
       this.term.input(`\x1b[200~${normalized}\x1b[201~`, true)
       return
     }
 
-    this.term.paste(data)
+    this.term.paste(sanitized)
   }
 
   onInput(callback: (data: string) => void): Disposable {
