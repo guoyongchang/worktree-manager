@@ -361,6 +361,7 @@ export const ExpandedSidebar: FC<ExpandedSidebarProps> = ({
           onTouchEnd={onTouchEnd}
           onTouchMove={onTouchMove}
           onTouchStart={onTouchStart}
+          refreshing={refreshing}
           selectedWorktree={selectedWorktree}
           showArchived={showArchived}
         />
@@ -596,6 +597,7 @@ const WorktreeList: FC<{
   onTouchEnd: () => void;
   onTouchMove: () => void;
   onTouchStart: (e: TouchEvent, worktree: WorktreeListItem) => void;
+  refreshing?: boolean;
   selectedWorktree: WorktreeSidebarProps['selectedWorktree'];
   showArchived: boolean;
 }> = ({
@@ -616,6 +618,7 @@ const WorktreeList: FC<{
   onTouchEnd,
   onTouchMove,
   onTouchStart,
+  refreshing = false,
   selectedWorktree,
   showArchived,
 }) => {
@@ -733,13 +736,20 @@ const WorktreeList: FC<{
         </div>
       </div>
       {activeWorktrees.length === 0 ? (
-        <div className="px-4 py-8 text-center">
-          <div className="flex justify-center mb-3">
-            <FolderIcon className="w-10 h-10 text-[var(--color-text-muted)]" />
+        refreshing && archivedWorktrees.length === 0 ? (
+          <div className="px-4 py-8 flex items-center justify-center gap-2 text-[var(--color-text-muted)] text-sm">
+            <RefreshIcon className="w-4 h-4 animate-spin" />
+            <span>{t('common.loading')}</span>
           </div>
-          <p className="text-[var(--color-text-muted)] text-sm">{t('sidebar.noWorktrees')}</p>
-          <p className="text-[var(--color-text-muted)] text-xs mt-1">{t('sidebar.noWorktreesHint')}</p>
-        </div>
+        ) : (
+          <div className="px-4 py-8 text-center">
+            <div className="flex justify-center mb-3">
+              <FolderIcon className="w-10 h-10 text-[var(--color-text-muted)]" />
+            </div>
+            <p className="text-[var(--color-text-muted)] text-sm">{t('sidebar.noWorktrees')}</p>
+            <p className="text-[var(--color-text-muted)] text-xs mt-1">{t('sidebar.noWorktreesHint')}</p>
+          </div>
+        )
       ) : (
         <DndContext
           sensors={sensors}
@@ -803,7 +813,7 @@ const WorktreeList: FC<{
                           tone="amber"
                         />
                       )}
-                      {worktree.projects.some(project => project.has_uncommitted) && !isLockedByOther && !isDeployed && (() => {
+                      {!worktree.status_loading && worktree.projects.some(project => project.has_uncommitted) && !isLockedByOther && !isDeployed && (() => {
                         const tip = worktree.projects
                           .filter(project => project.has_uncommitted)
                           .map(project => t('sidebar.uncommittedTip', { name: project.name, count: project.uncommitted_count }))

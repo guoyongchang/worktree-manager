@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { GIT_BATCH_CONCURRENCY, GIT_FETCH_CONCURRENCY, basename, mapWithConcurrency, normalizePath, uniqueFetchProjectPaths } from './utils';
+import { GIT_BATCH_CONCURRENCY, GIT_FETCH_CONCURRENCY, basename, getGitBatchConcurrency, mapWithConcurrency, normalizePath, uniqueFetchProjectPaths } from './utils';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -44,6 +44,15 @@ describe('mapWithConcurrency', () => {
   it('exposes a small default fan-out for git batches', () => {
     expect(GIT_BATCH_CONCURRENCY).toBe(2);
     expect(GIT_FETCH_CONCURRENCY).toBe(GIT_BATCH_CONCURRENCY);
+  });
+
+  it('uses platform-aware concurrency keeping Windows conservative at 2', () => {
+    expect(getGitBatchConcurrency('windows', 'fetch')).toBe(2);
+    expect(getGitBatchConcurrency('windows', 'mutate')).toBe(2);
+    expect(getGitBatchConcurrency('mac', 'fetch')).toBe(4);
+    expect(getGitBatchConcurrency('mac', 'mutate')).toBe(2);
+    expect(getGitBatchConcurrency('linux', 'fetch')).toBe(4);
+    expect(getGitBatchConcurrency('linux', 'mutate')).toBe(2);
   });
 });
 

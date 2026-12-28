@@ -558,9 +558,45 @@ export async function mergeToBaseBranch(path: string, baseBranch: string): Promi
   return callBackend<string>('merge_to_base_branch', { path, baseBranch });
 }
 
-/** Get branch diff statistics */
+const diffStatsInFlight = new Map<string, Promise<BranchDiffStats>>();
+const remoteBranchCheckInFlight = new Map<string, Promise<boolean>>();
+const diffStatsQueue: Array<() => void> = [];
+let diffStatsActive = 0;
+
+function runWithDiffStatsLimit<T>(fn: () => Promise<T>): Promise<T> {
+  const limit = getPlatform() === 'windows' ? 2 : 4;
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      diffStatsActive += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          diffStatsActive -= 1;
+          const next = diffStatsQueue.shift();
+          if (next) next();
+        });
+    };
+    if (diffStatsActive < limit) {
+      start();
+    } else {
+      diffStatsQueue.push(start);
+    }
+  });
+}
+
+/** Get branch diff statistics (in-flight deduplicated and concurrency-limited) */
 export async function getBranchDiffStats(path: string, baseBranch: string, testBranch?: string): Promise<BranchDiffStats> {
-  return callBackend<BranchDiffStats>('get_branch_diff_stats', { path, baseBranch, testBranch });
+  const key = `${path}\0${baseBranch}\0${testBranch ?? ''}`;
+  const existing = diffStatsInFlight.get(key);
+  if (existing) return existing;
+
+  const promise = runWithDiffStatsLimit(() =>
+    callBackend<BranchDiffStats>('get_branch_diff_stats', { path, baseBranch, testBranch }),
+  ).finally(() => {
+    diffStatsInFlight.delete(key);
+  });
+  diffStatsInFlight.set(key, promise);
+  return promise;
 }
 
 /** Create a pull request using gh CLI */
@@ -588,12 +624,20 @@ export async function closePtySessionsByPath(pathPrefix: string): Promise<string
   return callBackend<string[]>('pty_close_by_path', { pathPrefix });
 }
 
-/** Check if a remote branch exists */
+/** Check if a remote branch exists (in-flight deduplicated) */
 export async function checkRemoteBranchExists(
   path: string,
   branchName: string
 ): Promise<boolean> {
-  return callBackend<boolean>('check_remote_branch_exists', { path, branchName });
+  const key = `${path}\0${branchName}`;
+  const existing = remoteBranchCheckInFlight.get(key);
+  if (existing) return existing;
+
+  const promise = callBackend<boolean>('check_remote_branch_exists', { path, branchName }).finally(() => {
+    remoteBranchCheckInFlight.delete(key);
+  });
+  remoteBranchCheckInFlight.set(key, promise);
+  return promise;
 }
 
 /** Get list of remote branches */

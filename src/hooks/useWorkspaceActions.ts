@@ -18,7 +18,8 @@ import type {
   BackgroundDeleteState,
   BackgroundDeleteNotice,
 } from '../types';
-import { isTauri, getWindowLabel, removeProjectFromConfig, callBackend, syncAllProjectsToBase } from '../lib/backend';
+import { isTauri, getPlatform, getWindowLabel, removeProjectFromConfig, callBackend, syncAllProjectsToBase } from '../lib/backend';
+import { getGitBatchConcurrency, mapWithConcurrency } from '../lib/utils';
 import { recordWorkspaceSwitch } from '../lib/timeSaved';
 
 export interface UseWorkspaceActionsReturn {
@@ -426,6 +427,7 @@ export function useWorkspaceActions(
     setCreating(true);
     try {
       // Sync selected projects to base branch before creating worktree
+      let syncedBaseForAll = false;
       if (syncBeforeCreate && workspace.mainWorkspace) {
         const selectedNames = new Set(selectedProjects.keys());
         const projectPaths = workspace.mainWorkspace.projects
@@ -440,6 +442,7 @@ export function useWorkspaceActions(
             setCreating(false);
             return;
           }
+          syncedBaseForAll = projectPaths.length === selectedNames.size;
         }
       }
 
@@ -447,7 +450,9 @@ export function useWorkspaceActions(
         ([name, base_branch]) => ({ name, base_branch })
       );
       const effectiveFolderAlias = useFolderAlias && folderAlias.trim() ? folderAlias.trim() : undefined;
-      await workspace.createWorktree(newWorktreeName.trim(), projects, effectiveFolderAlias);
+      await workspace.createWorktree(newWorktreeName.trim(), projects, effectiveFolderAlias, {
+        skipBaseFetch: syncedBaseForAll,
+      });
       modals.setModal('showCreateModal', false);
     } catch (e) {
       workspace.setError(String(e));
@@ -495,10 +500,11 @@ export function useWorkspaceActions(
     const succeeded: string[] = [];
     const failed: Array<{ projectName: string; error: string }> = [];
     try {
-      for (let i = 0; i < projects.length; i++) {
-        const { projectName, baseBranch } = projects[i];
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'fetch');
+      let completedCount = 0;
+      await mapWithConcurrency(projects, concurrency, async ({ projectName, baseBranch }) => {
         setAddingProjectProgress({
-          current: i + 1,
+          current: Math.min(completedCount + 1, projects.length),
           total: projects.length,
           currentProject: projectName,
         });
@@ -514,8 +520,15 @@ export function useWorkspaceActions(
           succeeded.push(projectName);
         } catch (e) {
           failed.push({ projectName, error: String(e) });
+        } finally {
+          completedCount += 1;
+          if (completedCount < projects.length) {
+            setAddingProjectProgress((prev) =>
+              prev ? { ...prev, current: completedCount + 1 } : prev,
+            );
+          }
         }
-      }
+      });
 
       if (succeeded.length > 0) {
         await workspace.loadData();

@@ -142,13 +142,18 @@ interface GitOperationsProps {
   onSilentRefresh?: () => void | Promise<void>;
   onOpenTerminal?: (path: string) => void;
   autoRefreshSlot?: number;
+  initialStats?: BranchDiffStats;
   onStatsChanged?: (stats: BranchDiffStats) => void;
 }
 
+export interface GitBatchTriggerOptions {
+  skipParentRefresh?: boolean;
+}
+
 export interface GitOperationsHandle {
-  triggerSync: () => Promise<void>;
-  triggerPull: () => Promise<void>;
-  triggerRefresh: () => Promise<void>;
+  triggerSync: (options?: GitBatchTriggerOptions) => Promise<void>;
+  triggerPull: (options?: GitBatchTriggerOptions) => Promise<void>;
+  triggerRefresh: (options?: GitBatchTriggerOptions) => Promise<void>;
 }
 
 export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>(({
@@ -162,6 +167,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   onSilentRefresh,
   onOpenTerminal,
   autoRefreshSlot,
+  initialStats,
   onStatsChanged,
 }, ref) => {
   const { t } = useTranslation();
@@ -169,7 +175,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     useCallback((listener) => subscribeProjectGitQueue(projectPath, listener), [projectPath]),
     useCallback(() => getProjectGitQueueState(projectPath), [projectPath]),
   );
-  const [stats, setStats] = useState<BranchDiffStats | null>(null);
+  const [stats, setStats] = useState<BranchDiffStats | null>(() => initialStats ?? null);
   const [loading, setLoading] = useState(false);
   const [fetchingSyncing, setFetchingSyncing] = useState(false);
   const [activeAction, setActiveAction] = useState<'sync' | 'pull' | 'push' | 'mergeTest' | 'mergeBase' | null>(null);
@@ -572,7 +578,9 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   const runGitAction = async (
     action: NonNullable<typeof activeAction>,
     operation: () => Promise<string>,
+    options?: GitBatchTriggerOptions,
   ) => {
+    const skipParentRefresh = options?.skipParentRefresh ?? false;
     return enqueueProjectGitAction(projectPath, action, async () => {
       setActiveAction(action);
       activeActionRef.current = action;
@@ -590,13 +598,21 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
         const result = await runWithHardTimeout(operation);
         setSuccessWithAutoDismiss(result);
         addLog(projectPath, { level: 'success', operation: actionName, message: result || `${actionName} completed` });
-        await Promise.all([loadStats(), checkBranches(), awaitParentRefresh()]);
+        await Promise.all(
+          skipParentRefresh
+            ? [loadStats(), checkBranches()]
+            : [loadStats(), checkBranches(), awaitParentRefresh()],
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         addLog(projectPath, { level: 'error', operation: actionName, message: msg, detail: msg });
         setErrorMsg(msg, isConflictError(msg));
         // Silently refresh stats/branch state after failure or cancellation so UI never acts on stale branch info.
-        await Promise.all([loadStats(true), checkBranches(), awaitParentRefresh()]);
+        await Promise.all(
+          skipParentRefresh
+            ? [loadStats(true), checkBranches()]
+            : [loadStats(true), checkBranches(), awaitParentRefresh()],
+        );
       } finally {
         hardTimeoutRejectRef.current = null;
         setActiveAction(null);
@@ -607,23 +623,32 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   };
 
   useImperativeHandle(ref, () => ({
-    triggerSync: () => runGitAction('sync', () => syncWithBaseBranch(projectPath, baseBranch)),
-    triggerPull: () => runGitAction('pull', () => pullCurrentBranch(projectPath)),
-    triggerRefresh: () => handleRefresh(),
+    triggerSync: (options?: GitBatchTriggerOptions) =>
+      runGitAction('sync', () => syncWithBaseBranch(projectPath, baseBranch), options),
+    triggerPull: (options?: GitBatchTriggerOptions) =>
+      runGitAction('pull', () => pullCurrentBranch(projectPath), options),
+    triggerRefresh: (options?: GitBatchTriggerOptions) => handleRefresh(options),
   }));
 
-  const handleRefresh = async () => {
+  const handleRefresh = async (options?: GitBatchTriggerOptions) => {
+    const skipParentRefresh = options?.skipParentRefresh ?? false;
     return enqueueProjectGitAction(projectPath, 'refresh', async () => {
       const progressGen = startProgress('syncFetch', baseBranch, currentBranch);
       try {
         await syncRemoteState();
         addLog(projectPath, { level: 'success', operation: 'refresh', message: 'Remote state synced' });
-        await awaitParentRefresh();
+        if (!skipParentRefresh) {
+          await awaitParentRefresh();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         addLog(projectPath, { level: 'error', operation: 'refresh', message: msg, detail: msg });
         setErrorMsg(msg);
-        await Promise.all([loadStats(true), awaitParentRefresh()]);
+        await Promise.all(
+          skipParentRefresh
+            ? [loadStats(true)]
+            : [loadStats(true), awaitParentRefresh()],
+        );
       } finally {
         hardTimeoutRejectRef.current = null;
         completeProgress(progressGen);

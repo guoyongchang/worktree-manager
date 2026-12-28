@@ -2,6 +2,7 @@ use git2::{Repository, StatusOptions};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,6 +129,304 @@ static WORKTREE_QUEUES: LazyLock<Mutex<HashMap<PathBuf, Arc<FifoSlot>>>> =
 
 static FETCH_GATES: LazyLock<Mutex<HashMap<PathBuf, Arc<FifoSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Bounded cache of immutable commit-graph `(ahead, behind)` distances keyed by `(local_oid, upstream_oid)`.
+/// Commit objects are content-addressed and immutable, so cached distances never go stale.
+const GRAPH_CACHE_MAX_ENTRIES: usize = 8192;
+const GRAPH_CACHE_FILENAME: &str = "graph-distance-cache.v1";
+type GraphDistanceCache = HashMap<(git2::Oid, git2::Oid), (usize, usize)>;
+static GRAPH_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+static GRAPH_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static GRAPH_AHEAD_BEHIND_CACHE: LazyLock<Mutex<GraphDistanceCache>> = LazyLock::new(|| {
+    #[cfg(not(test))]
+    let initial = graph_distance_cache_path()
+        .map(|path| load_graph_cache_from_path(&path))
+        .unwrap_or_default();
+    #[cfg(test)]
+    let initial = HashMap::new();
+    Mutex::new(initial)
+});
+
+#[cfg_attr(test, allow(dead_code))]
+fn graph_distance_cache_path() -> Option<PathBuf> {
+    crate::config::get_global_config_path()
+        .parent()
+        .map(|dir| dir.join(GRAPH_CACHE_FILENAME))
+}
+
+fn load_graph_cache_from_path(path: &Path) -> GraphDistanceCache {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut cache = HashMap::new();
+    for line in content.lines() {
+        if cache.len() >= GRAPH_CACHE_MAX_ENTRIES {
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(a), Some(b), Some(ahead), Some(behind), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let (Ok(oid_a), Ok(oid_b), Ok(ahead), Ok(behind)) = (
+            git2::Oid::from_str(a),
+            git2::Oid::from_str(b),
+            ahead.parse::<usize>(),
+            behind.parse::<usize>(),
+        ) else {
+            continue;
+        };
+        cache.insert((oid_a, oid_b), (ahead, behind));
+    }
+    cache
+}
+
+fn save_graph_cache_to_path(path: &Path, cache: &GraphDistanceCache) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = GRAPH_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        GRAPH_CACHE_FILENAME,
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut file = std::fs::File::create(&tmp_path)?;
+    for ((oid_a, oid_b), (ahead, behind)) in cache.iter().take(GRAPH_CACHE_MAX_ENTRIES) {
+        writeln!(file, "{oid_a} {oid_b} {ahead} {behind}")?;
+    }
+    file.flush()?;
+    drop(file);
+
+    if std::fs::rename(&tmp_path, path).is_err() {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+    Ok(())
+}
+
+/// Persist newly computed commit-graph distances if the in-memory cache changed.
+/// Strictly best-effort: disk or rename failures are ignored so read-only scans never fail.
+pub(crate) fn flush_graph_distance_cache() {
+    #[cfg(not(test))]
+    {
+        if !GRAPH_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Some(path) = graph_distance_cache_path() else {
+            return;
+        };
+        let snapshot = match GRAPH_AHEAD_BEHIND_CACHE.lock() {
+            Ok(cache) => cache.clone(),
+            Err(_) => return,
+        };
+        let _ = save_graph_cache_to_path(&path, &snapshot);
+    }
+}
+
+fn ref_commit_oid(reference: &git2::Reference<'_>) -> Option<git2::Oid> {
+    reference
+        .target()
+        .or_else(|| reference.peel_to_commit().ok().map(|c| c.id()))
+}
+
+fn graph_ahead_behind_cached(
+    repo: &Repository,
+    local: git2::Oid,
+    upstream: git2::Oid,
+) -> Result<(usize, usize), git2::Error> {
+    if local == upstream {
+        return Ok((0, 0));
+    }
+    if let Ok(cache) = GRAPH_AHEAD_BEHIND_CACHE.lock() {
+        if let Some(&result) = cache.get(&(local, upstream)) {
+            return Ok(result);
+        }
+        if let Some(&(rev_ahead, rev_behind)) = cache.get(&(upstream, local)) {
+            return Ok((rev_behind, rev_ahead));
+        }
+    }
+    let result = repo.graph_ahead_behind(local, upstream)?;
+    if let Ok(mut cache) = GRAPH_AHEAD_BEHIND_CACHE.lock() {
+        if cache.len() >= GRAPH_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert((local, upstream), result);
+        GRAPH_CACHE_DIRTY.store(true, Ordering::Relaxed);
+    }
+    Ok(result)
+}
+
+/// Lightweight branch + dirty count reader for deploy/exit checks (skips commit-graph walks).
+pub(crate) fn get_branch_and_dirty_count(path: &Path) -> (String, usize) {
+    let repo = match Repository::open(path) {
+        Ok(r) => r,
+        Err(_) => return ("unknown".to_string(), 0),
+    };
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let dirty = count_uncommitted_changes(path, &repo, true);
+    (branch, dirty)
+}
+
+/// Check whether `rel_folder` (or any entry beneath it) is tracked in the git index.
+/// Returns `true` conservatively if the index cannot be opened.
+pub(crate) fn is_path_tracked_in_index(repo_path: &Path, rel_folder: &str) -> bool {
+    let normalized = rel_folder.replace('\\', "/").trim_matches('/').to_string();
+    if normalized.is_empty() {
+        return false;
+    }
+    let Ok(repo) = Repository::open(repo_path) else {
+        return true;
+    };
+    let Ok(index) = repo.index() else {
+        return true;
+    };
+    let prefix = format!("{normalized}/");
+    index.iter().any(|entry| {
+        let p = String::from_utf8_lossy(&entry.path);
+        p == normalized || p.starts_with(&prefix)
+    })
+}
+
+/// Return `false` only when we can confirm HEAD has zero commits ahead of `origin/<branch>`.
+/// Conservatively returns `true` when the remote branch is missing or the repo cannot be inspected.
+pub(crate) fn is_branch_ahead_of_remote(path: &Path) -> bool {
+    let Ok(repo) = Repository::open(path) else {
+        return true;
+    };
+    let Ok(head) = repo.head() else {
+        return true;
+    };
+    let Some(branch) = head.shorthand() else {
+        return true;
+    };
+    let Some(head_oid) = ref_commit_oid(&head) else {
+        return true;
+    };
+    let Ok(remote_ref) = repo.find_reference(&format!("refs/remotes/origin/{branch}")) else {
+        return true;
+    };
+    let Some(remote_oid) = ref_commit_oid(&remote_ref) else {
+        return true;
+    };
+    if head_oid == remote_oid {
+        return false;
+    }
+    match graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
+        Ok((ahead, _)) => ahead > 0,
+        Err(_) => true,
+    }
+}
+
+/// Fetch a single branch ref using protocol v2 and `--no-tags`, serialized on the repo's fetch gate.
+/// Returns `Ok(true)` if fetched, `Ok(false)` if `allow_missing_remote_ref` is true and the remote
+/// branch does not exist, or `Err(...)` for other failures.
+pub(crate) fn fetch_single_branch_for_worktree(
+    path: &Path,
+    branch: &str,
+    allow_missing_remote_ref: bool,
+) -> Result<bool, String> {
+    crate::utils::validate_git_ref_name(branch)?;
+    let timeout_secs = get_effective_ipc_timeout_seconds();
+    let cancel_gen = git_cancel_generation(path);
+    let _fetch_gate = acquire_fetch_gate_with_timeout(
+        resolve_git_common_dir(path),
+        path,
+        cancel_gen,
+        Duration::from_secs(timeout_secs),
+    )?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut fetch_cmd = git_command();
+    fetch_cmd
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .arg("-C")
+        .arg(path)
+        .args(["-c", "protocol.version=2", "fetch", "--no-tags", "origin"])
+        .arg(&refspec);
+    let output = run_command_with_timeout_opts(
+        &mut fetch_cmd,
+        "fetch single branch",
+        Duration::from_secs(timeout_secs),
+        Some((path, cancel_gen)),
+    )?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lower = stderr.to_lowercase();
+    if allow_missing_remote_ref
+        && (lower.contains("couldn't find remote ref")
+            || lower.contains("not found")
+            || lower.contains("does not match any"))
+    {
+        return Ok(false);
+    }
+    Err(format!(
+        "Git fetch failed: {}",
+        mask_url_credentials(stderr.trim())
+    ))
+}
+
+/// Fast pure-filesystem HEAD branch lookup (no git subprocess, no libgit2 repository initialization).
+pub(crate) fn read_head_branch_fast(repo_path: &Path) -> String {
+    let dot_git = repo_path.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let Ok(content) = std::fs::read_to_string(&dot_git) else {
+            return "unknown".to_string();
+        };
+        let Some(raw_gitdir) = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        else {
+            return "unknown".to_string();
+        };
+        let gitdir = PathBuf::from(raw_gitdir.trim());
+        let resolved = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            repo_path.join(gitdir)
+        };
+        resolved.join("HEAD")
+    } else {
+        return "unknown".to_string();
+    };
+    let Ok(head) = std::fs::read_to_string(head_path) else {
+        return "unknown".to_string();
+    };
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        branch.to_string()
+    } else if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        "HEAD".to_string()
+    }
+}
 
 fn worktree_queue_for(path: &Path) -> Arc<FifoSlot> {
     let key = canonical_repo_key(path);
@@ -424,6 +723,7 @@ impl Default for WorktreeInfo {
     }
 }
 
+#[cfg(test)]
 pub fn get_worktree_info(path: &Path) -> WorktreeInfo {
     get_worktree_info_for_branches(
         path,
@@ -432,6 +732,7 @@ pub fn get_worktree_info(path: &Path) -> WorktreeInfo {
     )
 }
 
+#[cfg(test)]
 pub fn get_worktree_info_for_branches(
     path: &Path,
     base_branch: &str,
@@ -508,12 +809,12 @@ fn get_worktree_info_for_branches_with(
     };
 
     let mut info = WorktreeInfo::default();
+    let head = repo.head().ok();
+    let head_oid = head.as_ref().and_then(ref_commit_oid);
 
     // Get current branch
-    if let Ok(head) = repo.head() {
-        if let Some(name) = head.shorthand() {
-            info.current_branch = name.to_string();
-        }
+    if let Some(name) = head.as_ref().and_then(|h| h.shorthand()) {
+        info.current_branch = name.to_string();
     }
 
     // Get remote URL
@@ -525,77 +826,50 @@ fn get_worktree_info_for_branches_with(
 
     info.uncommitted_count = count_uncommitted_changes(path, &repo, include_untracked);
 
-    // Check if merged to test branch
-    // This is a simplified check - just see if test branch ref exists and compare
-    if let Ok(test_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", test_branch)) {
-        if let Ok(head) = repo.head() {
-            if let (Ok(test_commit), Ok(head_commit)) =
-                (test_ref.peel_to_commit(), head.peel_to_commit())
-            {
-                // Check if head commit is ancestor of test branch
-                if let Ok(is_ancestor) =
-                    repo.graph_descendant_of(test_commit.id(), head_commit.id())
-                {
-                    info.is_merged_to_test = is_ancestor;
-                }
-            }
-            // Get ahead count relative to test branch
-            if let (Some(head_oid), Some(test_oid)) = (head.target(), test_ref.target()) {
-                if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, test_oid) {
+    // Compute test/base/remote commit-graph stats via cached immutable (Oid, Oid) lookups.
+    // Strict descendant check `graph_descendant_of(target, head)` equals `head != target && ahead == 0`.
+    if let Some(head_oid) = head_oid {
+        if let Ok(test_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", test_branch)) {
+            if let Some(test_oid) = ref_commit_oid(&test_ref) {
+                if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, test_oid) {
                     info.ahead_of_test = ahead;
+                    info.is_merged_to_test = head_oid != test_oid && ahead == 0;
                 }
             }
         }
-    }
 
-    // Get ahead/behind count relative to base branch
-    if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
-        if let Ok(head) = repo.head() {
-            if let (Ok(base_oid), Ok(head_oid)) =
-                (base_ref.target().ok_or(()), head.target().ok_or(()))
-            {
-                if let Ok((ahead, behind)) = repo.graph_ahead_behind(head_oid, base_oid) {
+        if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
+            if let Some(base_oid) = ref_commit_oid(&base_ref) {
+                if let Ok((ahead, behind)) = graph_ahead_behind_cached(&repo, head_oid, base_oid) {
                     info.ahead_of_base = ahead;
                     info.behind_base = behind;
-                }
-                // Check if merged to base (base contains HEAD)
-                if let Ok(is_ancestor) = repo.graph_descendant_of(base_oid, head_oid) {
-                    info.is_merged_to_base = is_ancestor;
+                    info.is_merged_to_base = head_oid != base_oid && ahead == 0;
                 }
             }
         }
-    }
 
-    // Get unpushed commits (ahead of origin/<current_branch>)
-    let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
-    if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
-        if let Ok(head) = repo.head() {
-            if let (Some(head_oid), Some(remote_oid)) = (head.target(), remote_ref.target()) {
-                if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, remote_oid) {
+        let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
+        if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
+            if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
+                if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
                     info.unpushed_commits = ahead;
                 }
             }
-        }
-    } else {
-        // Remote branch doesn't exist — all local commits are unpushed
-        if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
-            if let Ok(head) = repo.head() {
-                if let (Some(head_oid), Some(base_oid)) = (head.target(), base_ref.target()) {
-                    if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, base_oid) {
-                        info.unpushed_commits = ahead;
-                    }
-                }
-            }
+        } else {
+            // Remote branch doesn't exist — reuse base ahead count instead of re-walking the graph.
+            info.unpushed_commits = info.ahead_of_base;
         }
     }
 
     info
 }
 
+#[cfg(test)]
 fn get_base_branch_for_path(_path: &Path) -> &str {
     "uat"
 }
 
+#[cfg(test)]
 fn get_test_branch_for_path(_path: &Path) -> &str {
     "test"
 }
@@ -642,7 +916,7 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
             if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
                 if let Some(remote_oid) = remote_ref.target() {
                     // Branch exists on remote, check how many commits ahead
-                    if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, remote_oid) {
+                    if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
                         status.unpushed_commits = ahead;
                         status.is_pushed = ahead == 0;
                     }
@@ -654,7 +928,8 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
                 let base_ref = format!("refs/remotes/origin/{}", base_branch);
                 if let Ok(base_ref) = repo.find_reference(&base_ref) {
                     if let Some(base_oid) = base_ref.target() {
-                        if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, base_oid) {
+                        if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, base_oid)
+                        {
                             status.unpushed_commits = ahead;
                         }
                     }
@@ -669,21 +944,16 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
     // We check if there's a remote ref pointing to our branch
     let branch_name = &status.branch_name;
 
-    // Try to detect MR by checking if the branch has been merged or has remote tracking
-    // A more reliable way: check if remote branch exists with specific patterns
-    if let Ok(refs) = repo.references() {
-        for reference in refs.flatten() {
-            if let Some(name) = reference.name() {
-                // Check for GitLab merge request refs or GitHub pull refs
-                if name.contains("merge-requests") || name.contains("pull") {
+    // Try to detect MR by checking only GitLab MR / GitHub PR refs instead of all refs.
+    if let Ok(head_commit) = repo.head().and_then(|head| head.peel_to_commit()) {
+        let head_id = head_commit.id();
+        'mr_scan: for pattern in ["refs/merge-requests/*", "refs/pull/*"] {
+            if let Ok(refs) = repo.references_glob(pattern) {
+                for reference in refs.flatten() {
                     if let Ok(ref_commit) = reference.peel_to_commit() {
-                        if let Ok(head) = repo.head() {
-                            if let Ok(head_commit) = head.peel_to_commit() {
-                                if ref_commit.id() == head_commit.id() {
-                                    status.has_merge_request = true;
-                                    break;
-                                }
-                            }
+                        if ref_commit.id() == head_id {
+                            status.has_merge_request = true;
+                            break 'mr_scan;
                         }
                     }
                 }
@@ -927,8 +1197,10 @@ pub fn pull_current_branch(path: &Path) -> Result<String, String> {
     log::info!("[git] Pulling branch '{}' from origin", current_branch);
     let mut pull_cmd = git_command();
     pull_cmd
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .arg("-C")
         .arg(path)
+        .args(["-c", "protocol.version=2"])
         .arg("pull")
         .arg("--no-rebase")
         .arg("--ff")
@@ -990,11 +1262,12 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
         branch
     );
 
-    // Step 1: Fetch to ensure we have latest refs (non-critical unless cancelled)
+    // Step 1: Fetch only the target branch to avoid fetching hundreds of unrelated refs/tags.
     emit_git_progress(path, branch, "", "fetch");
-    log::info!("[git] Step 1/3: git fetch origin");
+    log::info!("[git] Step 1/3: git fetch origin {}", branch);
     {
         let timeout_secs = get_effective_ipc_timeout_seconds();
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         match acquire_fetch_gate_with_timeout(
             resolve_git_common_dir(path),
             path,
@@ -1007,7 +1280,8 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
                     .env("GIT_LFS_SKIP_SMUDGE", "1")
                     .arg("-C")
                     .arg(path)
-                    .args(["fetch", "origin"]);
+                    .args(["-c", "protocol.version=2", "fetch", "--no-tags", "origin"])
+                    .arg(&refspec);
                 match run_command_with_timeout_opts(
                     &mut fetch_cmd,
                     "switch branch fetch",
@@ -1015,7 +1289,7 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
                     Some((path, cancel_gen)),
                 ) {
                     Ok(out) if out.status.success() => {
-                        log::info!("[git] Step 1/3: git fetch origin succeeded");
+                        log::info!("[git] Step 1/3: git fetch origin {} succeeded", branch);
                     }
                     Ok(out) => {
                         let stderr_for_log =
@@ -1074,40 +1348,45 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
     }
     log::info!("[git] Step 2/3: git checkout {} succeeded", branch);
 
-    // Step 3: Pull latest changes (non-critical unless cancelled)
-    emit_git_progress(path, branch, branch, "pull");
-    log::info!(
-        "[git] Step 3/3: git pull --no-rebase --no-edit origin {}",
-        branch
-    );
-    let mut pull_cmd = git_command();
-    pull_cmd
-        .arg("-C")
-        .arg(path)
-        .args(["pull", "--no-rebase", "--no-edit", "origin", branch]);
-    match run_command_with_timeout_opts(
-        &mut pull_cmd,
-        "switch branch pull",
-        Duration::from_secs(get_effective_ipc_timeout_seconds()),
-        Some((path, cancel_gen)),
-    ) {
-        Ok(out) if out.status.success() => {
-            log::info!("[git] Step 3/3: git pull origin {} succeeded", branch);
+    // Step 3: Merge the remote-tracking branch locally instead of running a second network fetch.
+    if check_remote_branch_exists(path, branch).unwrap_or(false) {
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        emit_git_progress(path, branch, branch, "pull");
+        log::info!("[git] Step 3/3: git merge --ff --no-edit {}", remote_ref);
+        let mut merge_cmd = git_command();
+        merge_cmd
+            .arg("-C")
+            .arg(path)
+            .args(["merge", "--ff", "--no-edit", &remote_ref]);
+        match run_command_with_timeout_opts(
+            &mut merge_cmd,
+            "switch branch merge",
+            Duration::from_secs(get_effective_ipc_timeout_seconds()),
+            Some((path, cancel_gen)),
+        ) {
+            Ok(out) if out.status.success() => {
+                log::info!("[git] Step 3/3: git merge {} succeeded", remote_ref);
+            }
+            Ok(out) => {
+                let stderr_for_log = mask_url_credentials(&String::from_utf8_lossy(&out.stderr));
+                log::warn!(
+                    "[git] Step 3/3: git merge failed (non-critical): {}",
+                    stderr_for_log
+                );
+            }
+            Err(e) if is_cancelled_error(&e) => return Err(e),
+            Err(e) => {
+                log::warn!(
+                    "[git] Step 3/3: git merge error (non-critical): {}",
+                    mask_url_credentials(&e)
+                );
+            }
         }
-        Ok(out) => {
-            let stderr_for_log = mask_url_credentials(&String::from_utf8_lossy(&out.stderr));
-            log::warn!(
-                "[git] Step 3/3: git pull failed (non-critical): {}",
-                stderr_for_log
-            );
-        }
-        Err(e) if is_cancelled_error(&e) => return Err(e),
-        Err(e) => {
-            log::warn!(
-                "[git] Step 3/3: git pull error (non-critical): {}",
-                mask_url_credentials(&e)
-            );
-        }
+    } else {
+        log::info!(
+            "[git] Step 3/3: no remote-tracking ref for '{}', skipping local merge",
+            branch
+        );
     }
 
     log::info!(
@@ -1542,13 +1821,48 @@ fn sync_local_target_branch(path: &Path, target: &str, label: &str) -> Vec<Strin
         .collect();
 
     if holders.is_empty() {
-        let exists = run_git_cleanup(
-            path,
-            &["rev-parse", "--verify", "--quiet", &target_ref],
-            &format!("{} verify local target", label),
-        )
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        let (exists, is_ancestor, already_synced) = match Repository::open(path) {
+            Ok(repo) => match repo.find_reference(&target_ref) {
+                Ok(local_ref) => match repo.find_reference(&remote_ref) {
+                    Ok(rem_ref) => match (ref_commit_oid(&local_ref), ref_commit_oid(&rem_ref)) {
+                        (Some(local_oid), Some(remote_oid)) if local_oid == remote_oid => {
+                            (true, true, true)
+                        }
+                        (Some(local_oid), Some(remote_oid)) => {
+                            let ancestor = graph_ahead_behind_cached(&repo, local_oid, remote_oid)
+                                .map(|(ahead, _)| ahead == 0)
+                                .unwrap_or(false);
+                            (true, ancestor, false)
+                        }
+                        _ => (true, false, false),
+                    },
+                    Err(_) => (true, false, false),
+                },
+                Err(_) => (false, false, false),
+            },
+            Err(_) => {
+                let exists = run_git_cleanup(
+                    path,
+                    &["rev-parse", "--verify", "--quiet", &target_ref],
+                    &format!("{} verify local target", label),
+                )
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+                if !exists {
+                    (false, false, false)
+                } else {
+                    let is_ancestor = run_git_cleanup(
+                        path,
+                        &["merge-base", "--is-ancestor", &target_ref, &remote_ref],
+                        &format!("{} local target is-ancestor", label),
+                    )
+                    .map(|output| output.status.success())
+                    .unwrap_or(false);
+                    (true, is_ancestor, false)
+                }
+            }
+        };
+
         if !exists {
             log::info!(
                 "[{}] Step 6: no local {} branch, nothing to sync",
@@ -1558,13 +1872,17 @@ fn sync_local_target_branch(path: &Path, target: &str, label: &str) -> Vec<Strin
             return notes;
         }
 
-        let is_ancestor = run_git_cleanup(
-            path,
-            &["merge-base", "--is-ancestor", &target_ref, &remote_ref],
-            &format!("{} local target is-ancestor", label),
-        )
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        if already_synced {
+            log::info!(
+                "[{}] Step 6 OK: local {} already matches origin/{}",
+                label,
+                target,
+                target
+            );
+            notes.push(format!("✓ 本地 {} 分支已同步到 origin/{}", target, target));
+            return notes;
+        }
+
         if !is_ancestor {
             log::warn!(
                 "[{}] Step 6: local {} has commits not on origin/{}, leaving it untouched",
@@ -1837,7 +2155,7 @@ pub fn get_branch_diff_stats(
             if let (Ok(base_oid), Ok(head_oid)) =
                 (base_ref.target().ok_or(()), head.target().ok_or(()))
             {
-                if let Ok((ahead, behind)) = repo.graph_ahead_behind(head_oid, base_oid) {
+                if let Ok((ahead, behind)) = graph_ahead_behind_cached(&repo, head_oid, base_oid) {
                     stats.ahead = ahead;
                     stats.behind = behind;
                 }
@@ -1851,7 +2169,7 @@ pub fn get_branch_diff_stats(
             let remote_ref_name = format!("refs/remotes/origin/{}", current_branch);
             if let Ok(remote_ref) = repo.find_reference(&remote_ref_name) {
                 if let (Some(head_oid), Some(remote_oid)) = (head.target(), remote_ref.target()) {
-                    if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, remote_oid) {
+                    if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
                         stats.unpushed_commits = ahead;
                     }
                 }
@@ -1869,7 +2187,8 @@ pub fn get_branch_diff_stats(
             Ok(test_ref) => {
                 if let Ok(head) = repo.head() {
                     if let (Some(head_oid), Some(test_oid)) = (head.target(), test_ref.target()) {
-                        if let Ok((ahead, _)) = repo.graph_ahead_behind(head_oid, test_oid) {
+                        if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, test_oid)
+                        {
                             stats.ahead_of_test = ahead;
                             log::info!("[diff-stats] ahead_of_test={} (vs {})", ahead, test);
                         }
@@ -1888,13 +2207,8 @@ pub fn get_branch_diff_stats(
         log::info!("[diff-stats] No test_branch provided, skipping ahead_of_test");
     }
 
-    // Get changed files count
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(false);
-
-    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-        stats.changed_files = statuses.len();
-    }
+    // Get changed files count (uses fast git CLI with libgit2 fallback)
+    stats.changed_files = count_uncommitted_changes(path, &repo, true);
 
     stats
 }
@@ -2290,8 +2604,7 @@ fn fetch_remote_unlocked(path: &Path, cancel_gen: u64) -> Result<(), String> {
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .arg("-C")
         .arg(path)
-        .arg("fetch")
-        .arg("origin");
+        .args(["-c", "protocol.version=2", "fetch", "origin"]);
     let output = run_command_with_timeout_opts(
         &mut fetch_cmd,
         "fetch remote",
@@ -2319,31 +2632,18 @@ pub fn check_remote_branch_exists(path: &Path, branch_name: &str) -> Result<bool
         path.display(),
         branch_name
     );
-    // Check locally if the remote-tracking branch exists (no network call).
-    // Remote-tracking branches are updated by git fetch/pull/push operations,
-    // so this is accurate enough for UI button state.
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
-        .arg("branch")
-        .arg("-r")
-        .arg("--list")
-        .arg(format!("origin/{}", branch_name))
-        .output()
-        .map_err(|e| format!("Failed to execute git branch: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // Check locally if the remote-tracking branch exists via libgit2 (no subprocess / network).
+    // Remote-tracking branches are updated by git fetch/pull/push operations.
+    let repo = Repository::open(path).map_err(|e| {
         log::error!(
             "[git] Branch check failed for origin/{}: {}",
             branch_name,
-            stderr
+            e
         );
-        return Err(format!("Git branch check failed: {}", stderr));
-    }
-
-    let output_str = String::from_utf8_lossy(&output.stdout);
-    let exists = !output_str.trim().is_empty();
+        format!("Git branch check failed: {}", e)
+    })?;
+    let ref_name = format!("refs/remotes/origin/{}", branch_name);
+    let exists = repo.find_reference(&ref_name).is_ok();
     log::debug!(
         "[git] Remote branch origin/{} exists: {}",
         branch_name,
@@ -2352,42 +2652,22 @@ pub fn check_remote_branch_exists(path: &Path, branch_name: &str) -> Result<bool
     Ok(exists)
 }
 
-/// Get list of remote branches
+/// Get list of remote branches directly via `ls-remote` (no redundant full `git fetch`).
 pub fn get_remote_branches(path: &Path) -> Result<Vec<String>, String> {
     log::info!("[git] Getting remote branches: path={}", path.display());
-
-    // Fetch from remote to ensure we have the latest branch info
-    log::info!("[git] Step 1/2: git fetch origin");
-    let mut fetch_cmd = git_command();
-    fetch_cmd
+    log::info!("[git] Running git -c protocol.version=2 ls-remote --heads origin");
+    let mut ls_remote_cmd = git_command();
+    ls_remote_cmd
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .arg("-C")
         .arg(path)
-        .arg("fetch")
-        .arg("origin");
-    let fetch_output = run_git_logged(&mut fetch_cmd, "get remote branches fetch")
-        .map_err(|e| format!("Failed to execute git fetch: {}", e))?;
-
-    if !fetch_output.status.success() {
-        let stderr = String::from_utf8_lossy(&fetch_output.stderr);
-        log::error!("[git] Step 1/2 FAILED: git fetch: {}", stderr);
-        return Err(format!("Git fetch failed: {}", stderr));
-    }
-
-    // Get list of remote branches
-    log::info!("[git] Step 2/2: git ls-remote --heads origin");
-    let ls_remote_output = git_command()
-        .arg("-C")
-        .arg(path)
-        .arg("ls-remote")
-        .arg("--heads")
-        .arg("origin")
-        .output()
+        .args(["-c", "protocol.version=2", "ls-remote", "--heads", "origin"]);
+    let ls_remote_output = run_git_logged(&mut ls_remote_cmd, "get remote branches ls-remote")
         .map_err(|e| format!("Failed to execute git ls-remote: {}", e))?;
 
     if !ls_remote_output.status.success() {
         let stderr = String::from_utf8_lossy(&ls_remote_output.stderr);
-        log::error!("[git] Step 2/2 FAILED: git ls-remote: {}", stderr);
+        log::error!("[git] FAILED: git ls-remote: {}", stderr);
         return Err(format!("Git ls-remote failed: {}", stderr));
     }
 
@@ -3197,6 +3477,48 @@ mod tests {
 
     #[serial]
     #[test]
+    fn graph_ahead_behind_cached_matches_libgit2_and_strict_descendant_semantics() {
+        let repo_dir = make_test_repo();
+        let path = repo_dir.path();
+        let repo = Repository::open(path).expect("open test repo");
+
+        // Create a diverged commit on main after branching feature/demo.
+        let feature_oid = repo
+            .revparse_single("refs/heads/feature/demo")
+            .unwrap()
+            .id();
+        let base_oid = repo.revparse_single("refs/heads/main").unwrap().id();
+        run_git(path, &["checkout", "main"]);
+        std::fs::write(path.join("main-diverge.txt"), "diverge\n").expect("write diverge file");
+        run_git(path, &["add", "main-diverge.txt"]);
+        run_git(path, &["commit", "-m", "main diverge"]);
+        let main_tip_oid = repo.revparse_single("refs/heads/main").unwrap().id();
+
+        let pairs = [
+            ("same", base_oid, base_oid),
+            ("strict_ancestor", base_oid, feature_oid),
+            ("strict_descendant", feature_oid, base_oid),
+            ("diverged", feature_oid, main_tip_oid),
+        ];
+
+        for (label, local, target) in pairs {
+            let expected_ab = repo.graph_ahead_behind(local, target).unwrap();
+            let actual_ab = graph_ahead_behind_cached(&repo, local, target).unwrap();
+            assert_eq!(actual_ab, expected_ab, "ahead/behind mismatch for {label}");
+
+            let expected_desc = repo.graph_descendant_of(target, local).unwrap();
+            let actual_desc = local != target && actual_ab.0 == 0;
+            assert_eq!(actual_desc, expected_desc, "is_merged mismatch for {label}");
+
+            // Symmetric lookup (target, local) must swap (ahead, behind) accurately.
+            let rev_expected = repo.graph_ahead_behind(target, local).unwrap();
+            let rev_actual = graph_ahead_behind_cached(&repo, target, local).unwrap();
+            assert_eq!(rev_actual, rev_expected, "reverse mismatch for {label}");
+        }
+    }
+
+    #[serial]
+    #[test]
     fn get_branch_diff_stats_counts_behind_base_after_remote_advances() {
         let repo = make_test_repo();
         let path = repo.path();
@@ -3924,7 +4246,10 @@ mod tests {
         assert!(fetch_err.contains("Git fetch failed"), "{fetch_err}");
 
         let branches_err = get_remote_branches(non_git.path()).unwrap_err();
-        assert!(branches_err.contains("Git fetch failed"), "{branches_err}");
+        assert!(
+            branches_err.contains("Git ls-remote failed"),
+            "{branches_err}"
+        );
     }
 
     #[serial]
@@ -4484,5 +4809,53 @@ mod tests {
         );
         assert!(is_ancestor(&path, "feature/demo", "origin/test"));
         assert!(is_ancestor(&path, "feature/demo", "origin/main"));
+    }
+
+    #[test]
+    fn graph_distance_cache_round_trips_and_skips_corrupt_lines() {
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let cache_path = temp.path().join(GRAPH_CACHE_FILENAME);
+        let oid_a = git2::Oid::from_str("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let oid_b = git2::Oid::from_str("fedcba9876543210fedcba9876543210fedcba98").unwrap();
+        let mut cache = HashMap::new();
+        cache.insert((oid_a, oid_b), (3, 7));
+
+        save_graph_cache_to_path(&cache_path, &cache).expect("save cache");
+        let mut text = std::fs::read_to_string(&cache_path).expect("read cache");
+        text.push_str("corrupt line\nnot-an-oid fedcba9876543210fedcba9876543210fedcba98 1 2\n");
+        std::fs::write(&cache_path, text).expect("write cache with corrupt lines");
+
+        let loaded = load_graph_cache_from_path(&cache_path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(&(oid_a, oid_b)), Some(&(3, 7)));
+    }
+
+    #[serial]
+    #[test]
+    fn switch_branch_fetches_and_merges_remote_target_changes() {
+        let repo = make_test_repo();
+        let path = repo.path();
+        let origin_dir = path.join(".git").join("origin.git");
+
+        // Advance `main` on origin via a separate temporary clone.
+        let other = tempfile::tempdir().expect("create other clone");
+        run_git(
+            other.path(),
+            &["clone", origin_dir.to_str().unwrap(), "clone"],
+        );
+        let clone_path = other.path().join("clone");
+        run_git(&clone_path, &["config", "user.email", "other@example.com"]);
+        run_git(&clone_path, &["config", "user.name", "Other User"]);
+        run_git(&clone_path, &["checkout", "main"]);
+        std::fs::write(clone_path.join("remote-update.txt"), "from remote\n")
+            .expect("write remote update");
+        run_git(&clone_path, &["add", "remote-update.txt"]);
+        run_git(&clone_path, &["commit", "-m", "remote main update"]);
+        run_git(&clone_path, &["push", "origin", "main"]);
+
+        switch_branch(path, "main").expect("switch_branch succeeds");
+
+        assert_eq!(git_output(path, &["branch", "--show-current"]), "main");
+        assert!(path.join("remote-update.txt").exists());
     }
 }

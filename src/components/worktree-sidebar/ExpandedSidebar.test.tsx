@@ -172,6 +172,42 @@ describe('ExpandedSidebar worktree search', () => {
     expect(screen.getByText('sidebar.noWorktrees')).toBeInTheDocument();
   });
 
+  it('shows loading state instead of noWorktrees when refreshing an empty list', () => {
+    renderSidebar([], { refreshing: true, archivedWorktrees: [] });
+    expect(screen.getByText('common.loading')).toBeInTheDocument();
+    expect(screen.queryByText('sidebar.noWorktrees')).not.toBeInTheDocument();
+  });
+
+  it('renders skeleton worktree immediately without uncommitted warning while status_loading is true', () => {
+    const wt = makeWorktree({
+      name: 'wt-skeleton',
+      display_name: 'Skeleton WT',
+      status_loading: true,
+      projects: [
+        {
+          name: 'demo',
+          path: '/workspace/worktrees/wt-skeleton/projects/demo',
+          current_branch: 'feat/skeleton',
+          base_branch: 'main',
+          test_branch: 'test',
+          has_uncommitted: true,
+          uncommitted_count: 3,
+          is_merged_to_test: false,
+          is_merged_to_base: false,
+          ahead_of_base: 0,
+          behind_base: 0,
+          ahead_of_test: 0,
+          unpushed_commits: 0,
+          remote_url: '',
+        },
+      ],
+    });
+
+    const { container } = renderSidebar([wt], { refreshing: true });
+    expect(screen.getByText('Skeleton WT')).toBeInTheDocument();
+    expect(container.querySelector('.text-amber-500')).toBeNull();
+  });
+
   it('shows clickable background deletion progress badge in archive header while deleting', () => {
     const onToggleBatchArchiveModal = vi.fn();
     renderSidebar([], {

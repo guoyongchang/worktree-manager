@@ -426,6 +426,9 @@ pub struct WorktreeListItem {
     pub is_archived: bool,
     pub color: Option<WorktreeColor>,
     pub projects: Vec<ProjectStatus>,
+    /// True when returned from the fast directory-only shell listing before git status completes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_loading: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

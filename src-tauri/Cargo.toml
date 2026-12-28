@@ -2,7 +2,7 @@
 name = "worktree-manager"
 version = "0.1.2"
 description = "A Tauri App"
-authors = ["you"]
+authors = ["Guoyongchang"]
 edition = "2021"
 rust-version = "1.98"
 
@@ -93,3 +93,11 @@ serial_test = "=3.2.0"
 # Source stays in the cargo git cache, not in this repo. Based on tao 0.35.3.
 [patch.crates-io]
 tao = { git = "https://github.com/guoyongchang/tao", rev = "2c3ae6447376647e2ed093a69540e4c32a3f2abe" }
+
+# Keep libgit2 and zlib optimized in dev builds so large commit graphs scan at near-release speed
+# without slowing down incremental Rust rebuilds of worktree-manager itself.
+[profile.dev.package.libgit2-sys]
+opt-level = 3
+
+[profile.dev.package.libz-sys]
+opt-level = 3

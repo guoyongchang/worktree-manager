@@ -90,6 +90,8 @@ export interface WorktreeListItem {
   is_archived: boolean;
   color?: WorktreeColor;
   projects: ProjectStatus[];
+  /** True when populated from the fast directory-only listing before git status finishes. */
+  status_loading?: boolean;
 }
 
 export interface CreateProjectRequest {

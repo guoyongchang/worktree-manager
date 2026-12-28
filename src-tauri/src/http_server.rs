@@ -44,7 +44,6 @@ use crate::{
     archive_worktree_impl,
     check_worktree_status_impl,
     clone_project_impl,
-    create_worktree_impl,
     delete_archived_worktree_impl,
     deploy_to_main_impl,
     exit_main_occupation_impl,
@@ -324,7 +323,15 @@ async fn h_get_config_path_info(headers: HeaderMap) -> Response {
 async fn h_list_worktrees(headers: HeaderMap, Json(args): Json<Value>) -> Response {
     let sid = session_id(&headers);
     let include_archived = get_param_bool(&args, "include_archived", false);
-    result_json(list_worktrees_impl(&sid, include_archived))
+    let skip_git_status = get_param_bool(&args, "skip_git_status", false);
+    if skip_git_status {
+        result_json(crate::commands::worktree::list_worktrees_shell_impl(
+            &sid,
+            include_archived,
+        ))
+    } else {
+        result_json(list_worktrees_impl(&sid, include_archived))
+    }
 }
 
 async fn h_update_worktree_color(headers: HeaderMap, Json(args): Json<Value>) -> Response {
@@ -359,7 +366,12 @@ async fn h_create_worktree(headers: HeaderMap, Json(args): Json<Value>) -> Respo
             return (StatusCode::BAD_REQUEST, format!("Invalid request: {}", e)).into_response()
         }
     };
-    result_json(create_worktree_impl(&sid, request))
+    let skip_base_fetch = get_param_bool(&args, "skip_base_fetch", false);
+    result_json(crate::commands::worktree::create_worktree_with_options(
+        &sid,
+        request,
+        skip_base_fetch,
+    ))
 }
 
 async fn h_archive_worktree(headers: HeaderMap, Json(args): Json<Value>) -> Response {

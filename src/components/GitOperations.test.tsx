@@ -707,4 +707,38 @@ describe('GitOperations', () => {
     expect(backend.cancelGitOperation).toHaveBeenCalledWith('/tmp/worktree/multistep-api');
     expect(screen.getByText('git.operationTimedOut')).toBeInTheDocument();
   });
+
+  it('skips parent refresh when triggerRefresh/triggerSync receive skipParentRefresh: true', async () => {
+    backend.fetchProjectRemote.mockResolvedValue(undefined);
+    backend.syncWithBaseBranch.mockResolvedValue('Synced');
+    const onSilentRefresh = vi.fn().mockResolvedValue(undefined);
+    const ref: { current: GitOperationsHandle | null } = { current: null };
+
+    await act(async () => {
+      render(
+        <GitOperations
+          ref={ref}
+          projectPath="/tmp/worktree/batch-api"
+          projectName="batch-api"
+          baseBranch="uat"
+          testBranch="test"
+          currentBranch="feat/batch"
+          onSilentRefresh={onSilentRefresh}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await ref.current!.triggerRefresh({ skipParentRefresh: true });
+      await ref.current!.triggerSync({ skipParentRefresh: true });
+    });
+    expect(onSilentRefresh).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await ref.current!.triggerRefresh();
+    });
+    expect(onSilentRefresh).toHaveBeenCalledTimes(1);
+  });
 });

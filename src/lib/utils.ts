@@ -36,6 +36,20 @@ export const GIT_BATCH_CONCURRENCY = 2;
  */
 export const GIT_FETCH_CONCURRENCY = GIT_BATCH_CONCURRENCY;
 
+/**
+ * Platform-aware fan-out for batched git actions.
+ * Windows keeps concurrency at 2 to protect Credential Manager, corporate proxies,
+ * and NTFS/Defender from process storms. macOS/Linux can safely run 4 concurrent
+ * read-only fetches while keeping mutating batches conservative at 2.
+ */
+export function getGitBatchConcurrency(
+  platform: 'mac' | 'windows' | 'linux',
+  mode: 'fetch' | 'mutate' = 'mutate',
+): number {
+  if (platform === 'windows') return GIT_BATCH_CONCURRENCY;
+  return mode === 'fetch' ? 4 : GIT_BATCH_CONCURRENCY;
+}
+
 type FetchableProject = { name: string; path: string };
 
 /**

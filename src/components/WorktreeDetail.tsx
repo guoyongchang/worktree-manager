@@ -73,7 +73,7 @@ import type {
   TagDefinition,
 } from '../types';
 import { ProjectEditModal } from './ProjectEditModal';
-import { GIT_BATCH_CONCURRENCY, mapWithConcurrency } from '../lib/utils';
+import { GIT_BATCH_CONCURRENCY, getGitBatchConcurrency, mapWithConcurrency } from '../lib/utils';
 import { matchText, matchAnyTerm, splitSearchTerms, highlightText, type TextMatchResult } from '../lib/searchMatch';
 
 const StatusBadges: FC<{ project: ProjectStatus }> = ({ project }) => {
@@ -965,7 +965,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
     if (ops.length === 0) return;
     setMainAction('sync');
     try {
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerSync());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'mutate');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerSync({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setMainAction(null);
     }
@@ -976,7 +978,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
     if (ops.length === 0) return;
     setMainAction('pull');
     try {
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerPull());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'mutate');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerPull({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setMainAction(null);
     }
@@ -987,7 +991,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
     if (ops.length === 0) return;
     setMainAction('refresh');
     try {
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerRefresh());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'fetch');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerRefresh({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setMainAction(null);
     }
@@ -1000,7 +1006,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
       const ops = selectedWorktree.projects
         .map(p => gitOpsRefs.current.get(p.path))
         .filter(Boolean) as GitOperationsHandle[];
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerSync());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'mutate');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerSync({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setWorktreeAction(null);
     }
@@ -1013,7 +1021,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
       const ops = selectedWorktree.projects
         .map(p => gitOpsRefs.current.get(p.path))
         .filter(Boolean) as GitOperationsHandle[];
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerPull());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'mutate');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerPull({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setWorktreeAction(null);
     }
@@ -1026,7 +1036,9 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
       const ops = selectedWorktree.projects
         .map(p => gitOpsRefs.current.get(p.path))
         .filter(Boolean) as GitOperationsHandle[];
-      await mapWithConcurrency(ops, GIT_BATCH_CONCURRENCY, op => op.triggerRefresh());
+      const concurrency = getGitBatchConcurrency(getPlatform(), 'fetch');
+      await mapWithConcurrency(ops, concurrency, op => op.triggerRefresh({ skipParentRefresh: true }));
+      await onSilentRefresh?.();
     } finally {
       setWorktreeAction(null);
     }
@@ -1443,6 +1455,13 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                             currentBranch={proj.current_branch}
                             onSilentRefresh={onSilentRefresh}
                             onOpenTerminal={onOpenTerminalPanel}
+                            initialStats={{
+                              ahead: proj.ahead_of_base,
+                              behind: proj.behind_base,
+                              changed_files: proj.uncommitted_count,
+                              unpushed_commits: proj.unpushed_commits,
+                              ahead_of_test: proj.ahead_of_test,
+                            }}
                             onStatsChanged={(stats) => handleStatsChanged(projectPath, stats)}
                           />
                         </div>
@@ -1663,6 +1682,13 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                           currentBranch={proj.current_branch}
                           onSilentRefresh={onSilentRefresh}
                           onOpenTerminal={onOpenTerminalPanel}
+                          initialStats={{
+                            ahead: proj.ahead_of_base,
+                            behind: proj.behind_base,
+                            changed_files: proj.uncommitted_count,
+                            unpushed_commits: proj.unpushed_commits,
+                            ahead_of_test: proj.ahead_of_test,
+                          }}
                           onStatsChanged={(stats) => handleStatsChanged(proj.path, stats)}
                         />
                       </div>
@@ -2064,7 +2090,14 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                   </div>
                   <div className="flex items-center gap-3">
                     <div className="text-right">
-                      <StatusBadges project={liveProj} />
+                      {selectedWorktree.status_loading && !liveStats ? (
+                        <span className="inline-flex items-center gap-1 text-xs text-[var(--color-text-muted)]">
+                          <RefreshIcon className="w-3 h-3 animate-spin" />
+                          {t('common.loading')}
+                        </span>
+                      ) : (
+                        <StatusBadges project={liveProj} />
+                      )}
                     </div>
                     {isTauri() && (
                       <div className="flex items-center gap-1 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]">
@@ -2116,6 +2149,13 @@ export const WorktreeDetail: FC<WorktreeDetailProps> = ({
                     onSilentRefresh={onSilentRefresh}
                     onOpenTerminal={onOpenTerminalPanel}
                     autoRefreshSlot={selectedWorktree.is_archived ? undefined : index}
+                    initialStats={selectedWorktree.status_loading ? undefined : {
+                      ahead: proj.ahead_of_base,
+                      behind: proj.behind_base,
+                      changed_files: proj.uncommitted_count,
+                      unpushed_commits: proj.unpushed_commits,
+                      ahead_of_test: proj.ahead_of_test,
+                    }}
                     onStatsChanged={(stats) => handleStatsChanged(proj.path, stats)}
                   />
                 </div>

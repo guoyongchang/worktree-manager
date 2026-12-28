@@ -1006,6 +1006,19 @@ fn sync_single_project_to_base(
         Ok(msg) => {
             log::info!("[sync-base] {}: sync succeeded - {}", project_name, msg);
 
+            if !git_ops::is_branch_ahead_of_remote(path) {
+                log::info!(
+                    "[sync-base] {}: already up to date with origin, skipping push",
+                    project_name
+                );
+                return SyncBaseResult {
+                    path: path_str,
+                    project_name: project_name.to_string(),
+                    status: "success".to_string(),
+                    message: format!("{} (already up to date)", msg),
+                };
+            }
+
             let push_result = retry_push(&path_str, 3);
 
             match push_result {
@@ -1716,7 +1729,7 @@ mod tests {
 
         let remote_branches_err = get_remote_branches(path.clone()).await.unwrap_err();
         assert!(
-            remote_branches_err.contains("Git fetch failed"),
+            remote_branches_err.contains("Git ls-remote failed"),
             "{remote_branches_err}"
         );
 
@@ -1764,7 +1777,10 @@ mod tests {
             .expect("success result");
         assert_eq!(success.project_name, project_name);
         assert_eq!(success.status, "success");
-        assert!(success.message.contains("push succeeded"), "{success:?}");
+        assert!(
+            success.message.contains("already up to date"),
+            "{success:?}"
+        );
 
         let missing = results
             .iter()
@@ -1773,6 +1789,21 @@ mod tests {
         assert_eq!(missing.project_name, "missing");
         assert_eq!(missing.status, "failed");
         assert_eq!(missing.message, "Project path does not exist");
+
+        // Local commit ahead of origin should trigger a push.
+        std::fs::write(repo.path().join("ahead.txt"), "ahead\n").expect("write ahead file");
+        run_git(repo.path(), &["add", "ahead.txt"]);
+        run_git(repo.path(), &["commit", "-m", "local ahead commit"]);
+        let pushed_results =
+            sync_all_projects_to_base_impl(&label, vec![repo.path().to_string_lossy().to_string()])
+                .expect("sync ahead project");
+        assert_eq!(pushed_results.len(), 1);
+        assert_eq!(pushed_results[0].status, "success");
+        assert!(
+            pushed_results[0].message.contains("push succeeded"),
+            "{:?}",
+            pushed_results[0]
+        );
 
         let invalid = sync_single_project_to_base(repo.path(), "demo", "bad..branch");
         assert_eq!(invalid.status, "failed");

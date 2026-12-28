@@ -34,7 +34,7 @@ export interface UseWorkspaceReturn {
   addWorkspace: (name: string, path: string) => Promise<void>;
   createWorkspace: (name: string, path: string) => Promise<void>;
   removeWorkspace: (path: string) => Promise<void>;
-  createWorktree: (name: string, projects: CreateProjectRequest[], folderName?: string) => Promise<void>;
+  createWorktree: (name: string, projects: CreateProjectRequest[], folderName?: string, options?: { skipBaseFetch?: boolean }) => Promise<void>;
   cloneProject: (project: {
     name: string;
     repo_url: string;
@@ -73,6 +73,7 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const initialLoadDone = useRef(false);
+  const startupStarted = useRef(false);
   const spinnerOwners = useRef(0);
   const acquireSpinner = () => {
     spinnerOwners.current += 1;
@@ -83,6 +84,9 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
     if (spinnerOwners.current === 0) setRefreshing(false);
   };
   const loadVersion = useRef(0);
+  const workspaceEpochRef = useRef(0);
+  const inFlightLoadRef = useRef<Promise<WorkspaceConfig | undefined> | null>(null);
+  const queuedReloadRef = useRef<{ silent: boolean } | null>(null);
   const { isPrimary, cellId } = useCellContext();
   const explicitPath = !isPrimary ? initialWorkspacePath : undefined;
 
@@ -120,35 +124,70 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
     }
   }, [explicitPath]);
 
-  const loadData = useCallback(async (options?: { silent?: boolean }): Promise<WorkspaceConfig | undefined> => {
+  const runLoadData = useCallback(async (options?: { silent?: boolean }): Promise<WorkspaceConfig | undefined> => {
     const version = ++loadVersion.current;
     const t0 = performance.now();
-    const showSpinner = !options?.silent && initialLoadDone.current;
+    const showSpinner = !options?.silent;
     if (!options?.silent) {
       if (!initialLoadDone.current) {
         setLoading(true);
-      } else {
-        acquireSpinner();
       }
+      acquireSpinner();
     }
     setError(null);
     try {
       const extra = explicitPath ? { workspacePath: explicitPath } : {};
-      const [cfg, wts, main, path] = await Promise.all([
-        callBackend<WorkspaceConfig>("get_workspace_config", extra),
-        callBackend<WorktreeListItem[]>("list_worktrees", { includeArchived: true, ...extra }),
-        callBackend<MainWorkspaceStatus>("get_main_workspace_status", extra),
+      let fullWorktreesResolved = false;
+
+      // On first load (or after workspace switch), emit a directory-only shell listing so
+      // large workspaces show all worktree names immediately while full git status hydrates.
+      if (!initialLoadDone.current) {
+        void callBackend<WorktreeListItem[]>("list_worktrees", {
+          includeArchived: true,
+          skipGitStatus: true,
+          ...extra,
+        })
+          .then((shellWts) => {
+            if (version === loadVersion.current && !fullWorktreesResolved) {
+              setWorktrees(shellWts);
+            }
+          })
+          .catch(() => {
+            // Best-effort skeleton only; full list_worktrees remains authoritative.
+          });
+      }
+
+      // Apply each result as soon as it arrives so faster payloads render immediately
+      // while slower git scans continue in parallel.
+      const cfgPromise = callBackend<WorkspaceConfig>("get_workspace_config", extra).then((cfg) => {
+        if (version === loadVersion.current) setConfig(cfg);
+        return cfg;
+      });
+      const wtsPromise = callBackend<WorktreeListItem[]>("list_worktrees", { includeArchived: true, ...extra }).then((wts) => {
+        fullWorktreesResolved = true;
+        if (version === loadVersion.current) {
+          setWorktrees(wts);
+          initialLoadDone.current = true;
+        }
+        return wts;
+      });
+      const mainPromise = callBackend<MainWorkspaceStatus>("get_main_workspace_status", extra).then((main) => {
+        if (version === loadVersion.current) setMainWorkspace(main);
+        return main;
+      });
+      const pathPromise = (
         // get_config_path_info is localhost-only — skip in browser sharing mode
-        isTauri() ? callBackend<string>("get_config_path_info", extra).catch(() => '') : Promise.resolve(''),
-      ]);
+        isTauri() ? callBackend<string>("get_config_path_info", extra).catch(() => '') : Promise.resolve('')
+      ).then((path) => {
+        if (version === loadVersion.current) setConfigPath(path);
+        return path;
+      });
+
+      const [cfg, wts] = await Promise.all([cfgPromise, wtsPromise, mainPromise, pathPromise]);
       if (version !== loadVersion.current) {
         console.log(`[ws] loadData: discarded (stale v${version}, current v${loadVersion.current})`);
         return;
       }
-      setConfig(cfg);
-      setWorktrees(wts);
-      setMainWorkspace(main);
-      setConfigPath(path);
       initialLoadDone.current = true;
       console.log(`[ws] loadData: ${(performance.now() - t0).toFixed(1)}ms (${wts.length} worktrees)`);
       return cfg;
@@ -163,6 +202,52 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
     }
   }, [explicitPath]);
 
+  // Single-flight loadData with trailing-edge coalescing: overlapping calls never stack
+  // concurrent 99-repo scans onto the backend thread pool; at most one follow-up pass runs.
+  const loadData = useCallback(async (options?: { silent?: boolean }): Promise<WorkspaceConfig | undefined> => {
+    const epoch = workspaceEpochRef.current;
+    const isSilent = Boolean(options?.silent);
+
+    if (inFlightLoadRef.current) {
+      const prev = queuedReloadRef.current;
+      queuedReloadRef.current = {
+        silent: (prev?.silent ?? true) && isSilent,
+      };
+      const firstResult = await inFlightLoadRef.current;
+      if (epoch !== workspaceEpochRef.current) {
+        return firstResult;
+      }
+      // If another caller already started draining the trailing pass, wait for it instead.
+      if (inFlightLoadRef.current) {
+        return inFlightLoadRef.current;
+      }
+      const next = queuedReloadRef.current;
+      if (!next) {
+        return firstResult;
+      }
+      queuedReloadRef.current = null;
+      const trailing = runLoadData(next);
+      inFlightLoadRef.current = trailing;
+      try {
+        return await trailing;
+      } finally {
+        if (inFlightLoadRef.current === trailing) {
+          inFlightLoadRef.current = null;
+        }
+      }
+    }
+
+    const active = runLoadData({ silent: isSilent });
+    inFlightLoadRef.current = active;
+    try {
+      return await active;
+    } finally {
+      if (inFlightLoadRef.current === active) {
+        inFlightLoadRef.current = null;
+      }
+    }
+  }, [runLoadData]);
+
   // Sidebar refresh: rescan local worktree/main status only.
   // Mass `git fetch` of every repo is a per-project sync action, not a list refresh.
   const refreshWithFetch = useCallback(async () => {
@@ -171,8 +256,8 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
 
   useEffect(() => {
     if (!ready) return;
-    if (initialLoadDone.current) return;
-    initialLoadDone.current = true;
+    if (startupStarted.current) return;
+    startupStarted.current = true;
     if (shellMode) {
       // Shell mode: only load workspace list (cells handle their own worktree data)
       loadWorkspaces();
@@ -184,9 +269,13 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
   const switchWorkspace = useCallback(async (path: string) => {
     const t0 = performance.now();
     console.log(`[ws] switchWorkspace start → ${path}`);
-    // Bump version to cancel any in-flight loadData
+    // Bump version and epoch to cancel any in-flight or queued loadData
+    workspaceEpochRef.current += 1;
+    queuedReloadRef.current = null;
+    inFlightLoadRef.current = null;
     ++loadVersion.current;
     // Immediately show loading and clear stale data
+    initialLoadDone.current = false;
     setLoading(true);
     setConfig(null);
     setWorktrees([]);
@@ -234,8 +323,16 @@ export function useWorkspace(ready = true, initialWorkspacePath?: string, shellM
     }
   }, [loadWorkspaces, loadData]);
 
-  const createWorktree = useCallback(async (name: string, projects: CreateProjectRequest[], folderName?: string) => {
-    await callBackend("create_worktree", { request: { name, folderName: folderName || null, projects } });
+  const createWorktree = useCallback(async (
+    name: string,
+    projects: CreateProjectRequest[],
+    folderName?: string,
+    options?: { skipBaseFetch?: boolean },
+  ) => {
+    await callBackend("create_worktree", {
+      request: { name, folderName: folderName || null, projects },
+      skipBaseFetch: options?.skipBaseFetch ?? false,
+    });
     recordActivity('create');
     await loadData();
   }, [loadData]);

@@ -602,12 +602,33 @@ pub fn list_worktrees_impl(
     result
 }
 
+pub fn list_worktrees_shell_impl(
+    window_label: &str,
+    include_archived: bool,
+) -> Result<Vec<WorktreeListItem>, String> {
+    let start = std::time::Instant::now();
+    let (workspace_path, config) =
+        get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+
+    let worktrees_path = PathBuf::from(&workspace_path).join(&config.worktrees_dir);
+
+    if !worktrees_path.exists() {
+        return Ok(vec![]);
+    }
+
+    let result = scan_worktrees_dir_shell(&worktrees_path, &config, include_archived);
+    log::info!("list_worktrees (shell) took {:?}", start.elapsed());
+    result
+}
+
 #[tauri::command]
 pub(crate) async fn list_worktrees(
     window_label: String,
     include_archived: bool,
     workspace_path: Option<String>,
+    skip_git_status: Option<bool>,
 ) -> Result<Vec<WorktreeListItem>, String> {
+    let shell_only = skip_git_status.unwrap_or(false);
     if let Some(path) = workspace_path {
         let config = crate::config::load_workspace_config(&path);
         tokio::task::spawn_blocking(move || {
@@ -615,15 +636,25 @@ pub(crate) async fn list_worktrees(
             if !worktrees_path.exists() {
                 return Ok(vec![]);
             }
-            scan_worktrees_dir(&path, &worktrees_path, &config, include_archived)
+            if shell_only {
+                scan_worktrees_dir_shell(&worktrees_path, &config, include_archived)
+            } else {
+                scan_worktrees_dir(&path, &worktrees_path, &config, include_archived)
+            }
         })
         .await
         .map_err(|e| format!("Task join error: {}", e))?
     } else {
         let label = window_label.clone();
-        tokio::task::spawn_blocking(move || list_worktrees_impl(&label, include_archived))
-            .await
-            .map_err(|e| format!("Task join error: {}", e))?
+        tokio::task::spawn_blocking(move || {
+            if shell_only {
+                list_worktrees_shell_impl(&label, include_archived)
+            } else {
+                list_worktrees_impl(&label, include_archived)
+            }
+        })
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?
     }
 }
 
@@ -744,6 +775,88 @@ fn project_status_from_info(
     }
 }
 
+/// Fast directory-only worktree listing used for instant two-stage sidebar hydration.
+/// Zero git subprocesses, zero libgit2 repository initialization, zero disk writes.
+fn scan_worktrees_dir_shell(
+    dir: &PathBuf,
+    config: &crate::types::WorkspaceConfig,
+    include_archived: bool,
+) -> Result<Vec<WorktreeListItem>, String> {
+    let mapping = load_worktree_mapping(&dir.join("mapping.json"));
+    let entries = std::fs::read_dir(dir).map_err(|e| friendly_fs_error("无法读取目录", &e))?;
+
+    let mut items = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| friendly_fs_error("无法读取目录项", &e))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_archived = config.archived_worktrees.contains(&name);
+        if is_archived && !include_archived {
+            continue;
+        }
+        let projects_path = path.join("projects");
+        if !projects_path.exists() || !projects_path.is_dir() {
+            continue;
+        }
+        let mut projects = Vec::new();
+        if let Ok(proj_entries) = std::fs::read_dir(&projects_path) {
+            for proj_entry in proj_entries.flatten() {
+                let proj_path = proj_entry.path();
+                if !proj_path.is_dir() {
+                    continue;
+                }
+                let proj_name = proj_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let proj_config = config.projects.iter().find(|p| p.name == proj_name);
+                projects.push(ProjectStatus {
+                    name: proj_name,
+                    path: normalize_path(&proj_path.to_string_lossy()),
+                    current_branch: crate::git_ops::read_head_branch_fast(&proj_path),
+                    base_branch: proj_config
+                        .map(|p| p.base_branch.clone())
+                        .unwrap_or_else(|| "uat".to_string()),
+                    test_branch: proj_config
+                        .map(|p| p.test_branch.clone())
+                        .unwrap_or_else(|| "test".to_string()),
+                    has_uncommitted: false,
+                    uncommitted_count: 0,
+                    is_merged_to_test: false,
+                    is_merged_to_base: false,
+                    ahead_of_base: 0,
+                    behind_base: 0,
+                    ahead_of_test: 0,
+                    unpushed_commits: 0,
+                    remote_url: String::new(),
+                });
+            }
+        }
+        items.push(WorktreeListItem {
+            display_name: mapping.get(&name).cloned(),
+            color: config.worktree_colors.get(&name).cloned(),
+            is_archived,
+            path: normalize_path(&path.to_string_lossy()),
+            name,
+            projects,
+            status_loading: Some(true),
+        });
+    }
+
+    Ok(items)
+}
+
 fn scan_worktrees_dir(
     workspace_path: &str,
     dir: &PathBuf,
@@ -862,6 +975,8 @@ fn scan_worktrees_dir(
         grouped[wt_idx].push(status);
     }
 
+    crate::git_ops::flush_graph_distance_cache();
+
     Ok(shells
         .into_iter()
         .enumerate()
@@ -872,6 +987,7 @@ fn scan_worktrees_dir(
             is_archived: shell.is_archived,
             color: shell.color,
             projects: std::mem::take(&mut grouped[i]),
+            status_loading: None,
         })
         .collect())
 }
@@ -915,6 +1031,8 @@ fn get_main_workspace_status_by_path(
         }
     });
 
+    crate::git_ops::flush_graph_distance_cache();
+
     let result = MainWorkspaceStatus {
         path: normalize_path(&root_path.to_string_lossy()),
         name: config.name.clone(),
@@ -957,6 +1075,7 @@ fn setup_project_worktree(
     worktree_name: &str,
     proj_req: &CreateProjectRequest,
     proj_config: &ProjectConfig,
+    skip_base_fetch: bool,
 ) -> Result<(), String> {
     validate_git_ref_name(worktree_name)?;
     validate_git_ref_name(&proj_req.base_branch)?;
@@ -964,32 +1083,66 @@ fn setup_project_worktree(
     let main_proj_path = root.join("projects").join(&proj_req.name);
     let wt_proj_path = worktree_path.join("projects").join(&proj_req.name);
 
-    // Fetch origin first (with timeout)
-    log::info!("[worktree] Project '{}': git fetch origin", proj_req.name);
-    run_git_command_with_timeout(
-        &["fetch", "origin"],
-        main_proj_path.to_string_lossy().as_ref(),
-    )?;
+    // Fetch only base_branch (protocol v2, --no-tags), or skip if caller already synced it.
+    let need_base_fetch = !skip_base_fetch
+        || !crate::git_ops::check_remote_branch_exists(&main_proj_path, &proj_req.base_branch)
+            .unwrap_or(false);
+    if need_base_fetch {
+        log::info!(
+            "[worktree] Project '{}': fetching origin/{}",
+            proj_req.name,
+            proj_req.base_branch
+        );
+        crate::git_ops::fetch_single_branch_for_worktree(
+            &main_proj_path,
+            &proj_req.base_branch,
+            true,
+        )?;
+    } else {
+        log::info!(
+            "[worktree] Project '{}': skipping redundant base fetch for origin/{}",
+            proj_req.name,
+            proj_req.base_branch
+        );
+    }
 
-    // Check if branch already exists
-    let branch_check = git_command()
-        .args([
-            "-C",
-            main_proj_path.to_string_lossy().as_ref(),
-            "branch",
-            "--list",
-            worktree_name,
-        ])
-        .output();
+    // Check if branch already exists locally via libgit2 (fallback to git CLI only if open fails).
+    let branch_exists = match git2::Repository::open(&main_proj_path) {
+        Ok(repo) => repo
+            .find_branch(worktree_name, git2::BranchType::Local)
+            .is_ok(),
+        Err(_) => git_command()
+            .args([
+                "-C",
+                main_proj_path.to_string_lossy().as_ref(),
+                "branch",
+                "--list",
+                worktree_name,
+            ])
+            .output()
+            .as_ref()
+            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false),
+    };
 
-    let branch_exists = branch_check
-        .as_ref()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
-
-    // Check if the same-named remote branch already exists (after fetch, so tracking refs are current).
+    // Check if the same-named remote branch already exists using targeted single-branch fetch.
     let remote_branch_exists = if !branch_exists {
-        crate::git_ops::check_remote_branch_exists(&main_proj_path, worktree_name).unwrap_or(false)
+        if worktree_name != proj_req.base_branch {
+            match crate::git_ops::fetch_single_branch_for_worktree(
+                &main_proj_path,
+                worktree_name,
+                true,
+            ) {
+                Ok(exists) => exists,
+                Err(_) => {
+                    crate::git_ops::check_remote_branch_exists(&main_proj_path, worktree_name)
+                        .unwrap_or(false)
+                }
+            }
+        } else {
+            crate::git_ops::check_remote_branch_exists(&main_proj_path, worktree_name)
+                .unwrap_or(false)
+        }
     } else {
         false
     };
@@ -1076,12 +1229,12 @@ fn setup_project_worktree(
     // Only push (to create or update the remote branch) for new or locally-existing branches.
     if !remote_branch_exists {
         log::info!(
-            "[worktree] Project '{}': git push -u origin {}",
+            "[worktree] Project '{}': git push -u origin {} --no-verify",
             proj_req.name,
             worktree_name
         );
         let push_output = run_git_command_with_timeout(
-            &["push", "-u", "origin", worktree_name],
+            &["push", "-u", "origin", worktree_name, "--no-verify"],
             wt_proj_path.to_string_lossy().as_ref(),
         );
 
@@ -1133,18 +1286,20 @@ fn setup_project_worktree(
         if main_folder.exists() && !wt_folder.exists() {
             create_symlink(&main_folder, &wt_folder).ok();
 
-            // Remove from git index if it's tracked
-            git_command()
-                .args([
-                    "-C",
-                    wt_proj_path.to_string_lossy().as_ref(),
-                    "rm",
-                    "--cached",
-                    "-r",
-                    folder_name,
-                ])
-                .output()
-                .ok();
+            // Remove from git index only if it is actually tracked.
+            if crate::git_ops::is_path_tracked_in_index(&wt_proj_path, folder_name) {
+                git_command()
+                    .args([
+                        "-C",
+                        wt_proj_path.to_string_lossy().as_ref(),
+                        "rm",
+                        "--cached",
+                        "-r",
+                        folder_name,
+                    ])
+                    .output()
+                    .ok();
+            }
         }
     }
 
@@ -1208,6 +1363,14 @@ fn write_worktree_local(
 pub fn create_worktree_impl(
     window_label: &str,
     request: CreateWorktreeRequest,
+) -> Result<String, String> {
+    create_worktree_with_options(window_label, request, false)
+}
+
+pub fn create_worktree_with_options(
+    window_label: &str,
+    request: CreateWorktreeRequest,
+    skip_base_fetch: bool,
 ) -> Result<String, String> {
     validate_git_ref_name(&request.name)?;
     // 目录名同样必须校验：folder_name 会拼进磁盘路径，未校验则 `../` 可逃逸出 worktrees 目录。
@@ -1323,6 +1486,7 @@ pub fn create_worktree_impl(
                         &request.name,
                         proj_req,
                         proj_config,
+                        skip_base_fetch,
                     )
                 })
             })
@@ -1373,13 +1537,17 @@ const CREATE_WORKTREE_MIN_TIMEOUT_SECS: u64 = 600;
 pub(crate) async fn create_worktree(
     window_label: String,
     request: CreateWorktreeRequest,
+    skip_base_fetch: Option<bool>,
 ) -> Result<String, String> {
     let label = window_label.clone();
+    let skip_fetch = skip_base_fetch.unwrap_or(false);
     let timeout_secs =
         CREATE_WORKTREE_MIN_TIMEOUT_SECS.max(crate::config::get_effective_ipc_timeout_seconds());
     match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
-        tokio::task::spawn_blocking(move || create_worktree_impl(&label, request)),
+        tokio::task::spawn_blocking(move || {
+            create_worktree_with_options(&label, request, skip_fetch)
+        }),
     )
     .await
     {
@@ -1493,26 +1661,32 @@ pub fn check_worktree_status_impl(
     }
 
     if let Ok(entries) = std::fs::read_dir(&projects_path) {
+        let mut jobs = Vec::new();
         for entry in entries.flatten() {
             let proj_path = entry.path();
             if !proj_path.is_dir() {
                 continue;
             }
-
             let proj_name = proj_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-
             let base_branch = config
                 .projects
                 .iter()
                 .find(|p| p.name == proj_name)
-                .map(|p| p.base_branch.as_str())
-                .unwrap_or("uat");
+                .map(|p| p.base_branch.clone())
+                .unwrap_or_else(|| "uat".to_string());
+            jobs.push((proj_path, proj_name, base_branch));
+        }
 
-            let branch_status = get_branch_status(&proj_path, &proj_name, base_branch);
+        let statuses = par_map(jobs, |(proj_path, proj_name, base_branch)| {
+            get_branch_status(&proj_path, &proj_name, &base_branch)
+        });
+
+        for branch_status in statuses {
+            let proj_name = branch_status.project_name.clone();
 
             if branch_status.has_uncommitted {
                 status.errors.push(format!(
@@ -2106,6 +2280,8 @@ pub fn delete_archived_worktree_in_workspace(
     // the directory removal below decides whether the delete succeeded.
     let main_projects = root.join("projects");
     let projects_path = worktree_path.join("projects");
+    let mut affected_main_projects: Vec<PathBuf> = Vec::new();
+    let has_projects_dir = projects_path.exists();
     if let Ok(entries) = fs::read_dir(&projects_path) {
         for entry in entries.flatten() {
             let proj_path = entry.path();
@@ -2125,6 +2301,7 @@ pub fn delete_archived_worktree_in_workspace(
                 );
                 continue;
             }
+            affected_main_projects.push(main_proj_path.clone());
             let wt_dir = proj_path.to_string_lossy().to_string();
             match run_git_command_with_timeout_secs(
                 &["worktree", "remove", "--force", &wt_dir],
@@ -2196,73 +2373,71 @@ pub fn delete_archived_worktree_in_workspace(
         }
     }
 
-    // Step 4/5: prune registrations whose directory is now gone (covers a failed
-    // `git worktree remove` above), so that `git branch -D` below is not refused.
-    if let Ok(entries) = fs::read_dir(&main_projects) {
-        for entry in entries.flatten() {
-            let proj_path = entry.path();
-            if !proj_path.is_dir() {
-                continue;
+    // Step 4 & 5: prune registrations whose directory is now gone and remove local branch
+    // only for the projects that belonged to this worktree (fall back to all main projects
+    // only if the worktree had no projects directory at all).
+    let target_main_projects: Vec<PathBuf> = if has_projects_dir {
+        affected_main_projects
+    } else if let Ok(entries) = fs::read_dir(&main_projects) {
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let branch_name_owned = branch_name.to_string();
+    par_map(target_main_projects, |proj_path| {
+        if let Err(e) = run_git_command_with_timeout_secs(
+            &["worktree", "prune"],
+            &proj_path.to_string_lossy(),
+            DELETE_GIT_TIMEOUT_SECS,
+        ) {
+            log::warn!(
+                "[worktree] git worktree prune failed in {}: {}",
+                proj_path.display(),
+                e
+            );
+        }
+
+        let proj_name = proj_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        match run_git_command_with_timeout_secs(
+            &["branch", "-D", &branch_name_owned],
+            &proj_path.to_string_lossy(),
+            DELETE_GIT_TIMEOUT_SECS,
+        ) {
+            Ok(output) if output.status.success() => {
+                log::info!(
+                    "Deleted branch '{}' from project '{}'",
+                    branch_name_owned,
+                    proj_name
+                );
             }
-            if let Err(e) = run_git_command_with_timeout_secs(
-                &["worktree", "prune"],
-                &proj_path.to_string_lossy(),
-                DELETE_GIT_TIMEOUT_SECS,
-            ) {
+            Ok(output) => {
+                // Branch might not exist in this project, that's fine; anything else is
+                // worth a log line (e.g. still checked out in another worktree).
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.contains("not found") {
+                    log::warn!(
+                        "[worktree] git branch -D {} in '{}' returned non-zero: {}",
+                        branch_name_owned,
+                        proj_name,
+                        mask_url_credentials(stderr.trim())
+                    );
+                }
+            }
+            Err(e) => {
                 log::warn!(
-                    "[worktree] git worktree prune failed in {}: {}",
-                    proj_path.display(),
+                    "[worktree] git branch -D {} in '{}' failed to run: {}",
+                    branch_name_owned,
+                    proj_name,
                     e
                 );
             }
         }
-    }
-
-    // Step 5/5: 仅在目录删除确认成功后才删除分支（不可逆操作放最后）。
-    // 个别项目分支删除失败不影响整体一致性（worktree 目录已不存在）。
-    if let Ok(entries) = fs::read_dir(&main_projects) {
-        for entry in entries.flatten() {
-            let proj_path = entry.path();
-            if !proj_path.is_dir() {
-                continue;
-            }
-            let proj_name = proj_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            match run_git_command_with_timeout_secs(
-                &["branch", "-D", branch_name],
-                &proj_path.to_string_lossy(),
-                DELETE_GIT_TIMEOUT_SECS,
-            ) {
-                Ok(output) if output.status.success() => {
-                    log::info!(
-                        "Deleted branch '{}' from project '{}'",
-                        branch_name,
-                        proj_name
-                    );
-                }
-                Ok(output) => {
-                    // Branch might not exist in this project, that's fine; anything else is
-                    // worth a log line (e.g. still checked out in another worktree).
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    if !stderr.contains("not found") {
-                        log::warn!(
-                            "[worktree] git branch -D {} in '{}' returned non-zero: {}",
-                            branch_name,
-                            proj_name,
-                            mask_url_credentials(stderr.trim())
-                        );
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "[worktree] git branch -D {} in '{}' failed to run: {}",
-                        branch_name,
-                        proj_name,
-                        e
-                    );
-                }
-            }
-        }
-    }
+    });
 
     // Clean up mapping entry if exists
     if mapping.contains_key(folder_key) {
@@ -2394,34 +2569,48 @@ pub fn add_project_to_worktree_in_workspace(
         request.base_branch
     );
 
-    // Step 1: Fetch origin first
+    // Step 1: Fetch only base_branch using protocol v2 and --no-tags.
     log::info!(
-        "[worktree] Step 1/3: git fetch origin for project '{}'",
+        "[worktree] Step 1/3: fetching origin/{} for project '{}'",
+        request.base_branch,
         request.project_name
     );
-    run_git_command_with_timeout(
-        &["fetch", "origin"],
-        main_proj_path.to_string_lossy().as_ref(),
-    )?;
+    crate::git_ops::fetch_single_branch_for_worktree(&main_proj_path, &request.base_branch, true)?;
 
-    // Check if branch already exists
-    let branch_check = git_command()
-        .args([
-            "-C",
-            main_proj_path.to_string_lossy().as_ref(),
-            "branch",
-            "--list",
-            &branch_name,
-        ])
-        .output();
-
-    let branch_exists = branch_check
-        .as_ref()
-        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
+    // Check if branch already exists locally via libgit2 (fallback to git CLI only if open fails).
+    let branch_exists = match git2::Repository::open(&main_proj_path) {
+        Ok(repo) => repo
+            .find_branch(&branch_name, git2::BranchType::Local)
+            .is_ok(),
+        Err(_) => git_command()
+            .args([
+                "-C",
+                main_proj_path.to_string_lossy().as_ref(),
+                "branch",
+                "--list",
+                &branch_name,
+            ])
+            .output()
+            .as_ref()
+            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false),
+    };
 
     let remote_branch_exists = if !branch_exists {
-        crate::git_ops::check_remote_branch_exists(&main_proj_path, &branch_name).unwrap_or(false)
+        if branch_name != request.base_branch {
+            match crate::git_ops::fetch_single_branch_for_worktree(
+                &main_proj_path,
+                &branch_name,
+                true,
+            ) {
+                Ok(exists) => exists,
+                Err(_) => crate::git_ops::check_remote_branch_exists(&main_proj_path, &branch_name)
+                    .unwrap_or(false),
+            }
+        } else {
+            crate::git_ops::check_remote_branch_exists(&main_proj_path, &branch_name)
+                .unwrap_or(false)
+        }
     } else {
         false
     };
@@ -2515,7 +2704,7 @@ pub fn add_project_to_worktree_in_workspace(
         // Even though there are no user commits yet, this is necessary to prevent
         // IDEs from defaulting to push to the base branch (uat/main).
         let push_output = run_git_command_with_timeout(
-            &["push", "-u", "origin", &branch_name],
+            &["push", "-u", "origin", &branch_name, "--no-verify"],
             wt_proj_path.to_string_lossy().as_ref(),
         );
         match push_output {
@@ -2565,18 +2754,20 @@ pub fn add_project_to_worktree_in_workspace(
         if main_folder.exists() && !wt_folder.exists() {
             create_symlink(&main_folder, &wt_folder).ok();
 
-            // Remove from git index if it's tracked
-            git_command()
-                .args([
-                    "-C",
-                    wt_proj_path.to_string_lossy().as_ref(),
-                    "rm",
-                    "--cached",
-                    "-r",
-                    folder_name,
-                ])
-                .output()
-                .ok();
+            // Remove from git index only if it is actually tracked.
+            if crate::git_ops::is_path_tracked_in_index(&wt_proj_path, folder_name) {
+                git_command()
+                    .args([
+                        "-C",
+                        wt_proj_path.to_string_lossy().as_ref(),
+                        "rm",
+                        "--cached",
+                        "-r",
+                        folder_name,
+                    ])
+                    .output()
+                    .ok();
+            }
         }
     }
 
@@ -2701,8 +2892,8 @@ pub fn deploy_to_main_impl(
                 .unwrap_or("")
                 .to_string();
 
-            let info = crate::git_ops::get_worktree_info(&proj_path);
-            wt_branches.insert(proj_name, info.current_branch);
+            let (current_branch, _) = crate::git_ops::get_branch_and_dirty_count(&proj_path);
+            wt_branches.insert(proj_name, current_branch);
         }
     }
 
@@ -2720,14 +2911,15 @@ pub fn deploy_to_main_impl(
             continue;
         }
 
-        let info = crate::git_ops::get_worktree_info(&main_proj_path);
-        if info.uncommitted_count > 0 {
+        let (current_branch, uncommitted_count) =
+            crate::git_ops::get_branch_and_dirty_count(&main_proj_path);
+        if uncommitted_count > 0 {
             return Err(format!(
                 "Project '{}' in main workspace has {} uncommitted changes. Please commit or stash them first.",
-                proj_name, info.uncommitted_count
+                proj_name, uncommitted_count
             ));
         }
-        original_branches.insert(proj_name.clone(), info.current_branch);
+        original_branches.insert(proj_name.clone(), current_branch);
     }
 
     let occupation = MainWorkspaceOccupation {
@@ -2927,11 +3119,12 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
                 continue;
             }
 
-            let info = crate::git_ops::get_worktree_info(&main_proj_path);
-            if info.uncommitted_count > 0 {
+            let (_, uncommitted_count) =
+                crate::git_ops::get_branch_and_dirty_count(&main_proj_path);
+            if uncommitted_count > 0 {
                 return Err(format!(
                     "Project '{}' in main workspace has {} uncommitted changes. Use force to discard them.",
-                    proj_name, info.uncommitted_count
+                    proj_name, uncommitted_count
                 ));
             }
         }
@@ -5073,5 +5266,76 @@ mod tests {
         assert!(load_workspace_config(&ws_b_str)
             .archived_worktrees
             .contains(&"shared-feature".to_string()));
+    }
+
+    #[serial]
+    #[test]
+    fn list_worktrees_shell_returns_skeleton_with_branch_and_status_loading() {
+        let workspace = tempfile::tempdir().expect("create workspace");
+        make_origin_backed_project(workspace.path(), "demo");
+        let label = bind_workspace(
+            workspace.path(),
+            &workspace_config(vec![project_config("demo")]),
+        );
+
+        create_worktree_impl(
+            &label,
+            CreateWorktreeRequest {
+                name: "shell-feat".to_string(),
+                folder_name: Some("calm-shell".to_string()),
+                projects: vec![CreateProjectRequest {
+                    name: "demo".to_string(),
+                    base_branch: "main".to_string(),
+                }],
+            },
+        )
+        .expect("create worktree");
+
+        let shell = list_worktrees_shell_impl(&label, true).expect("shell listing");
+        assert_eq!(shell.len(), 1);
+        assert_eq!(shell[0].name, "calm-shell");
+        assert_eq!(shell[0].display_name.as_deref(), Some("shell-feat"));
+        assert_eq!(shell[0].status_loading, Some(true));
+        assert_eq!(shell[0].projects.len(), 1);
+        assert_eq!(shell[0].projects[0].current_branch, "shell-feat");
+
+        let full = list_worktrees_impl(&label, true).expect("full listing");
+        assert_eq!(full[0].status_loading, None);
+    }
+
+    #[serial]
+    #[test]
+    fn create_worktree_with_skip_base_fetch_reuses_existing_origin_ref() {
+        let workspace = tempfile::tempdir().expect("create workspace");
+        let project_path = make_origin_backed_project(workspace.path(), "demo");
+        let label = bind_workspace(
+            workspace.path(),
+            &workspace_config(vec![project_config("demo")]),
+        );
+
+        // Verify origin/main exists locally before skip_base_fetch creation.
+        assert!(
+            crate::git_ops::check_remote_branch_exists(&project_path, "main")
+                .expect("check origin/main")
+        );
+
+        let created = create_worktree_with_options(
+            &label,
+            CreateWorktreeRequest {
+                name: "skip-fetch-feature".to_string(),
+                folder_name: None,
+                projects: vec![CreateProjectRequest {
+                    name: "demo".to_string(),
+                    base_branch: "main".to_string(),
+                }],
+            },
+            true,
+        )
+        .expect("create worktree with skip_base_fetch");
+        let wt_project = PathBuf::from(created).join("projects").join("demo");
+        assert_eq!(
+            git_output(&wt_project, &["branch", "--show-current"]),
+            "skip-fetch-feature"
+        );
     }
 }

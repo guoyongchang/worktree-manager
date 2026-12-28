@@ -337,6 +337,13 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                                 worktreeDisplayName={selectedWorktree.display_name || selectedWorktree.name}
                                                 onSilentRefresh={onSilentRefresh}
                                                 autoRefreshSlot={selectedWorktree.is_archived ? undefined : index}
+                                                initialStats={selectedWorktree.status_loading ? undefined : {
+                                                    ahead: project.ahead_of_base,
+                                                    behind: project.behind_base,
+                                                    changed_files: project.uncommitted_count,
+                                                    unpushed_commits: project.unpushed_commits,
+                                                    ahead_of_test: project.ahead_of_test,
+                                                }}
                                             />
 
                                             {/* Open terminal for this project */}
