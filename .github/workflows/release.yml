@@ -23,7 +23,7 @@ on:
         default: 'false'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -33,19 +33,28 @@ jobs:
   prepare:
     name: Generate version
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Generate version from date
         id: version
+        shell: bash
+        env:
+          MAJOR_INPUT: ${{ github.event.inputs.major_version }}
         run: |
-          MAJOR="${{ github.event.inputs.major_version || '0' }}"
+          MAJOR="${MAJOR_INPUT:-0}"
+          if ! [[ "$MAJOR" =~ ^[0-9]+$ ]]; then
+            echo "Invalid major_version: expected a non-negative integer" >&2
+            exit 1
+          fi
           YYYYMMDD=$(date -u +%Y%m%d)
           HHMMSS=$(( $(date -u +%-H) * 10000 + $(date -u +%-M) * 100 + $(date -u +%-S) ))
           VERSION="${MAJOR}.${YYYYMMDD}.${HHMMSS}"
@@ -144,6 +153,8 @@ jobs:
 
   release:
     needs: prepare
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -157,10 +168,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
 
@@ -168,13 +179,13 @@ jobs:
       # （dtolnay/rust-toolchain 不读取该文件，需在此显式指定）。
       # macOS 需要双架构 target 以构建 universal 包；其他平台该输入为空。
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.98.0
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
           cache-on-failure: true
@@ -212,7 +223,7 @@ jobs:
           echo "Set version to $APP_VERSION"
 
       - name: Cache npm downloads
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
@@ -419,17 +430,19 @@ jobs:
     name: Publish MCP if changed
     needs: prepare
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: packages/mcp
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: https://registry.npmjs.org
@@ -439,14 +452,16 @@ jobs:
       - name: Skip when the MCP package did not change
         id: changes
         working-directory: .
+        env:
+          FORCE_MCP: ${{ inputs.force_mcp }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          if [ "${{ inputs.force_mcp }}" = "true" ]; then
+          if [ "$FORCE_MCP" = "true" ]; then
             echo "force_mcp=true; publishing even though packages/mcp may be unchanged"
             echo "changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          TAG="${{ needs.prepare.outputs.tag }}"
-          PREV=$(git tag --sort=-creatordate | grep -E '^v[0-9]' | grep -v "^${TAG}$" | head -1 || true)
+          PREV=$(git tag --sort=-creatordate | grep -E '^v[0-9]' | grep -vxF "$TAG" | head -1 || true)
           echo "Previous tag: ${PREV:-<none>}"
           if [ -z "$PREV" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
