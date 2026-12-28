@@ -4,6 +4,7 @@ import {
   matchText as matchWorktreeName,
   highlightText as highlightWorktreeName,
 } from '../../lib/searchMatch';
+import { worktreeIconClass, worktreeIconStyle } from '../../lib/worktreeColor';
 import {
   DndContext,
   DragOverlay,
@@ -779,13 +780,8 @@ const WorktreeList: FC<{
                   >
                     <div className="flex items-center gap-2.5">
                       <GitBranch className={`w-4 h-4 ${isLockedByOther || isDeployed ? 'text-[var(--color-text-muted)]' :
-                        worktree.color === 'red' ? 'text-red-400' :
-                        worktree.color === 'orange' ? 'text-orange-400' :
-                        worktree.color === 'yellow' ? 'text-yellow-400' :
-                        worktree.color === 'green' ? 'text-emerald-400' :
-                        worktree.color === 'purple' ? 'text-purple-400' :
-                        'text-[var(--color-accent)]'
-                      }`} />
+                        worktreeIconClass(worktree.color) ?? (worktreeIconStyle(worktree.color) ? '' : 'text-[var(--color-accent)]')
+                      }`} style={isLockedByOther || isDeployed ? undefined : worktreeIconStyle(worktree.color)} />
                       <TooltipProvider delayDuration={300}>
                         <Tooltip>
                           <TooltipTrigger asChild>

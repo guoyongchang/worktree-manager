@@ -56,8 +56,14 @@ function createMockTransport(opts: {
     },
     getChangedFiles: async () => [],
     getRemoteBranches: async () => [],
-    commitAll: async () => ({}),
-    pushToRemote: async () => ({}),
+    commitAll: async (...args) => {
+      calls.push({ method: 'commitAll', args });
+      return {};
+    },
+    pushToRemote: async (...args) => {
+      calls.push({ method: 'pushToRemote', args });
+      return {};
+    },
     switchBranch: async (projectPath, branchName) => {
       calls.push({ method: 'switchBranch', args: [projectPath, branchName] });
       return { ok: true };
@@ -82,6 +88,7 @@ function createMockTransport(opts: {
     },
     requestConfirm: async (action, summary) => {
       calls.push({ method: 'requestConfirm', args: [action, summary] });
+      return 'approval-token';
     },
     createWorkspace: async () => ({}),
     removeWorkspace: async () => ({}),
@@ -100,7 +107,7 @@ function getResultText(result: { content: Array<{ type: string; text?: string }>
   return first && 'text' in first && typeof first.text === 'string' ? first.text : '';
 }
 
-test('merge_to_test checks branch, syncs base, fetches remote, and merges without confirmation dialog', async () => {
+test('merge_to_test checks branch, confirms, syncs base, fetches remote, and merges', async () => {
   const projectPath = '/ws/worktrees/feat-1/projects/api';
   const { transport, calls } = createMockTransport({
     projects: [
@@ -128,15 +135,17 @@ test('merge_to_test checks branch, syncs base, fetches remote, and merges withou
     [
       'listWorktrees',
       'getMainWorkspaceStatus',
+      'requestConfirm',
       'syncWithBase',
       'fetchProjectRemote',
       'getBranchDiffStats',
       'mergeToTest',
     ]
   );
-  assert.deepEqual(calls[2].args, [projectPath, 'uat']);
-  assert.deepEqual(calls[5].args, [projectPath, 'test']);
-  assert.equal(calls.some((c) => c.method === 'requestConfirm'), false);
+  assert.deepEqual(calls[2].args[0], '合并到 test');
+  assert.deepEqual(calls[3].args, [projectPath, 'uat']);
+  assert.deepEqual(calls[6].args, [projectPath, 'test']);
+  assert.equal(calls.filter((c) => c.method === 'requestConfirm').length, 1);
   const body = JSON.parse(getResultText(res));
   assert.equal(body.checked_branch, 'feat/req-1');
   assert.equal(body.synced_base, 'uat');
@@ -228,7 +237,7 @@ test('merge_to_test aborts merge when syncWithBase fails', async () => {
   assert.equal(calls.some((c) => c.method === 'mergeToTest'), false);
 });
 
-test('merge_to_uat checks branch, syncs project base, enforces gate, and delegates confirmation to server mergeToBase', async () => {
+test('merge_to_uat checks branch, confirms once, syncs project base, enforces gate, and merges', async () => {
   const projectPath = '/ws/worktrees/feat-1/projects/api';
   const { transport, calls } = createMockTransport({
     projects: [
@@ -252,15 +261,15 @@ test('merge_to_uat checks branch, syncs project base, enforces gate, and delegat
     [
       'listWorktrees',
       'getMainWorkspaceStatus',
+      'requestConfirm',
       'syncWithBase',
       'getBranchDiffStats',
       'mergeToBase',
     ]
   );
-  assert.deepEqual(calls[2].args, [projectPath, 'uat']);
-  assert.deepEqual(calls[4].args, [projectPath, 'uat']);
-  // Server-side /api/merge_to_base_branch triggers desktop confirm; client must not double-confirm
-  assert.equal(calls.some((c) => c.method === 'requestConfirm'), false);
+  assert.deepEqual(calls[3].args, [projectPath, 'uat']);
+  assert.deepEqual(calls[5].args, [projectPath, 'uat']);
+  assert.equal(calls.filter((c) => c.method === 'requestConfirm').length, 1);
 });
 
 test('merge_to_uat fetches remote when project base differs from uat target', async () => {
@@ -287,15 +296,16 @@ test('merge_to_uat fetches remote when project base differs from uat target', as
     [
       'listWorktrees',
       'getMainWorkspaceStatus',
+      'requestConfirm',
       'syncWithBase',
       'fetchProjectRemote',
       'getBranchDiffStats',
       'mergeToBase',
     ]
   );
-  assert.deepEqual(calls[2].args, [projectPath, 'main']);
-  assert.deepEqual(calls[4].args, [projectPath, 'uat', undefined]);
-  assert.deepEqual(calls[5].args, [projectPath, 'uat']);
+  assert.deepEqual(calls[3].args, [projectPath, 'main']);
+  assert.deepEqual(calls[5].args, [projectPath, 'uat', undefined]);
+  assert.deepEqual(calls[6].args, [projectPath, 'uat']);
 });
 
 test('merge_to_uat blocks when ahead commits exceed max_ahead threshold', async () => {
@@ -382,7 +392,7 @@ test('merge_to_uat blocks when project path is not found in current workspace', 
   assert.equal(calls.some((c) => c.method === 'mergeToBase'), false);
 });
 
-test('workspace_switch and deploy_to_main forward cleanly without duplicate client confirm', async () => {
+test('single-step mutations rely on server-side confirmation without duplicate client confirm', async () => {
   const { transport, calls } = createMockTransport({});
   const handlers = buildAdvancedHandlers(transport);
 
@@ -395,4 +405,20 @@ test('workspace_switch and deploy_to_main forward cleanly without duplicate clie
     { method: 'deployToMain', args: ['feat-1'] },
     { method: 'switchBranch', args: ['/ws/clp/projects/api', 'feat/x'] },
   ]);
+});
+
+test('commit_and_push confirms once and reuses the approval token', async () => {
+  const { transport, calls } = createMockTransport({});
+  const handlers = buildAdvancedHandlers(transport);
+
+  const res = await handlers.commit_and_push({
+    project_path: '/ws/projects/api',
+    message: 'feat: confirm once',
+  });
+
+  assert.equal(res.isError, undefined);
+  assert.deepEqual(calls.map((c) => c.method), ['requestConfirm', 'commitAll', 'pushToRemote']);
+  assert.equal(calls[0].args[0], '提交并推送');
+  assert.equal(calls[1].args[5], 'approval-token');
+  assert.equal(calls[2].args[1], 'approval-token');
 });

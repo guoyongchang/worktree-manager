@@ -327,6 +327,7 @@ export function WorkspaceCell({ initialWorkspacePath, closable, onClose }: Works
               onTabContextMenu={handleTerminalTabContextMenu}
               onCloseTab={terminalHook.handleCloseTerminalTab}
               onCloseAllTabs={terminalHook.handleCloseAllTerminalTabs}
+              onReorderTabs={terminalHook.reorderTerminalTabs}
               onToggle={terminalHook.handleToggleTerminal}
               onCollapse={() => terminalHook.setTerminalVisible(false)}
               fullscreenMode={terminalFullscreen}
@@ -427,7 +428,7 @@ export function WorkspaceCell({ initialWorkspacePath, closable, onClose }: Works
             onClose={() => actions.setContextMenu(null)}
             onArchive={() => actions.openArchiveModal(actions.contextMenu!.worktree)}
             currentColor={actions.contextMenu.worktree.color}
-            onSetColor={(color) => workspace.updateWorktreeColor(actions.contextMenu!.worktree.name, color as import('../types').WorktreeColor | null)}
+            onSetColor={(color) => workspace.updateWorktreeColor(actions.contextMenu!.worktree.name, color)}
           />
         )}
 
@@ -436,10 +437,16 @@ export function WorkspaceCell({ initialWorkspacePath, closable, onClose }: Works
             x={terminalTabMenu.x}
             y={terminalTabMenu.y}
             onClose={() => setTerminalTabMenu(null)}
-            onDuplicate={() => {
-              terminalHook.handleDuplicateTerminal(terminalTabMenu.path);
+            onDuplicate={(name) => {
+              terminalHook.handleDuplicateTerminal(terminalTabMenu.path, name);
               setTerminalTabMenu(null);
             }}
+            onRename={(name) => {
+              terminalHook.handleRenameTerminalTab(terminalTabMenu.path, name);
+              setTerminalTabMenu(null);
+            }}
+            defaultDuplicateName={terminalHook.previewDuplicateName(terminalTabMenu.path)}
+            currentName={terminalTabMenu.name}
             onCloseTab={() => {
               terminalHook.handleCloseTerminalTab(terminalTabMenu.path);
               setTerminalTabMenu(null);

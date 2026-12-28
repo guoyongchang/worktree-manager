@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::Emitter;
@@ -12,11 +12,32 @@ use crate::http_server::{load_mcp_config, save_mcp_config, McpConfig};
 static MCP_CONFIRMS: LazyLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+const MCP_APPROVAL_TTL: Duration = Duration::from_secs(900);
+
+/// Tokens issued after a successful desktop confirmation. Multi-step MCP tools
+/// (merge / commit_and_push) reuse one token across their internal calls so the
+/// user approves the whole operation once.
+static MCP_APPROVALS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn confirms() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
     &MCP_CONFIRMS
 }
 
+fn approvals() -> &'static Mutex<HashMap<String, Instant>> {
+    &MCP_APPROVALS
+}
+
+fn prune_expired_approvals(map: &mut HashMap<String, Instant>) {
+    let now = Instant::now();
+    map.retain(|_, expires_at| *expires_at > now);
+}
+
 pub async fn request_mcp_confirm(action: String, summary: String) -> Result<(), String> {
+    request_mcp_confirm_token(action, summary).await.map(|_| ())
+}
+
+pub async fn request_mcp_confirm_token(action: String, summary: String) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     confirms()
@@ -34,12 +55,78 @@ pub async fn request_mcp_confirm(action: String, summary: String) -> Result<(), 
         return Err("桌面端未打开，无法向用户确认".to_string());
     }
     match tokio::time::timeout(Duration::from_secs(120), rx).await {
-        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(true)) => {
+            let token = uuid::Uuid::new_v4().to_string();
+            let mut map = approvals()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            prune_expired_approvals(&mut map);
+            map.insert(token.clone(), Instant::now() + MCP_APPROVAL_TTL);
+            Ok(token)
+        }
         Ok(Ok(false)) | Ok(Err(_)) => Err("用户取消了这次操作".to_string()),
         Err(_) => {
             confirms().lock().ok().and_then(|mut map| map.remove(&id));
             Err("等待用户确认超时".to_string())
         }
+    }
+}
+
+pub fn is_valid_mcp_approval(token: &str) -> bool {
+    let mut map = approvals()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_expired_approvals(&mut map);
+    map.contains_key(token)
+}
+
+/// Require either a valid approval token from the current operation or a fresh
+/// desktop confirmation.
+pub async fn ensure_mcp_confirmed(
+    token: Option<&str>,
+    action: String,
+    summary: String,
+) -> Result<(), String> {
+    if token.is_some_and(is_valid_mcp_approval) {
+        return Ok(());
+    }
+    request_mcp_confirm(action, summary).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_tokens_are_validated_and_expired_tokens_are_pruned() {
+        let valid = "valid-token";
+        let expired = "expired-token";
+        {
+            let mut map = approvals().lock().unwrap();
+            map.insert(valid.to_string(), Instant::now() + Duration::from_secs(30));
+            map.insert(expired.to_string(), Instant::now() - Duration::from_secs(1));
+        }
+        assert!(is_valid_mcp_approval(valid));
+        assert!(!is_valid_mcp_approval(expired));
+        assert!(!is_valid_mcp_approval("unknown"));
+        approvals().lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn valid_approval_token_skips_desktop_confirmation() {
+        let token = "test-approved-token".to_string();
+        approvals()
+            .lock()
+            .unwrap()
+            .insert(token.clone(), Instant::now() + Duration::from_secs(30));
+        let result = ensure_mcp_confirmed(
+            Some(token.as_str()),
+            "测试".to_string(),
+            "无需再次弹窗".to_string(),
+        )
+        .await;
+        approvals().lock().unwrap().clear();
+        assert!(result.is_ok());
     }
 }
 

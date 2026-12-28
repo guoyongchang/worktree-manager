@@ -84,6 +84,7 @@ interface PrepareMergeOk {
   syncBaseBranch: string;
   syncResult: unknown;
   stats: BranchDiffStats;
+  approvalToken?: string;
 }
 
 async function prepareMerge(
@@ -153,9 +154,26 @@ async function prepareMerge(
     };
   }
 
+  // 3b. 合并前（包括同步 base 等会改动工作区的步骤）必须弹出桌面确认。
+  //     确认后拿到短期 token，后续 sync/fetch/merge 请求携带它以避免重复弹窗。
+  const branchText = currentBranch ?? '当前分支';
+  let approvalToken: string | undefined;
+  try {
+    const approval = await transport.requestConfirm(
+      `合并到 ${params.label}`,
+      `将把 ${params.projectPath} 的分支 ${branchText} 合并到 ${params.targetBranch}（合并前同步基线 ${syncBaseBranch}）。`
+    );
+    approvalToken = typeof approval === 'string' ? approval : undefined;
+  } catch (e) {
+    return {
+      ok: false,
+      error: `合并到 ${params.label} 未确认，已取消：${extractErrorMessage(e)}`,
+    };
+  }
+
   let syncResult: unknown;
   try {
-    syncResult = await transport.syncWithBase(params.projectPath, syncBaseBranch);
+    syncResult = await transport.syncWithBase(params.projectPath, syncBaseBranch, approvalToken);
   } catch (e) {
     return {
       ok: false,
@@ -165,7 +183,7 @@ async function prepareMerge(
 
   // 4. 若目标分支不同于刚同步的 base（如 test，或项目 base 非 uat 时合并到 uat），再 fetch 刷新目标远端 ref
   if (params.needRemoteFetchAfterSync || syncBaseBranch !== params.targetBranch) {
-    await transport.fetchProjectRemote(params.projectPath);
+    await transport.fetchProjectRemote(params.projectPath, approvalToken);
   }
 
   // 5. diff 确定性 + 提交量/工作区护栏
@@ -185,7 +203,7 @@ async function prepareMerge(
     return { ok: false, error: `合并到 ${params.label} 被拦截：${gate.reason}` };
   }
 
-  return { ok: true, currentBranch, syncBaseBranch, syncResult, stats };
+  return { ok: true, currentBranch, syncBaseBranch, syncResult, stats, approvalToken };
 }
 
 export function buildAdvancedHandlers(transport: Transport): Record<string, ToolHandler> {
@@ -256,9 +274,21 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
       const authorName = args?.author_name as string | undefined;
       const authorEmail = args?.author_email as string | undefined;
       const skipHooks = typeof args?.skip_hooks === 'boolean' ? (args.skip_hooks as boolean) : undefined;
-      const committed = await transport.commitAll(projectPath, message, authorName, authorEmail, skipHooks);
+      const approval = await transport.requestConfirm(
+        '提交并推送',
+        `将提交 ${projectPath} 的全部改动并推送到远程：${message.slice(0, 80)}`
+      );
+      const approvalToken = typeof approval === 'string' ? approval : undefined;
+      const committed = await transport.commitAll(
+        projectPath,
+        message,
+        authorName,
+        authorEmail,
+        skipHooks,
+        approvalToken
+      );
       try {
-        const pushed = await transport.pushToRemote(projectPath);
+        const pushed = await transport.pushToRemote(projectPath, approvalToken);
         return textResult({ committed, pushed });
       } catch (e) {
         return errorResult(
@@ -285,7 +315,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         args,
       });
       if (!prep.ok) return errorResult(prep.error);
-      const mergeResult = await transport.mergeToTest(projectPath, testBranch);
+      const mergeResult = await transport.mergeToTest(projectPath, testBranch, prep.approvalToken);
       return textResult({
         checked_branch: prep.currentBranch,
         synced_base: prep.syncBaseBranch,
@@ -308,8 +338,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         args,
       });
       if (!prep.ok) return errorResult(prep.error);
-      // 桌面端确认框由服务端 /api/merge_to_base_branch 统一弹出
-      const mergeResult = await transport.mergeToBase(projectPath, baseBranch);
+      const mergeResult = await transport.mergeToBase(projectPath, baseBranch, prep.approvalToken);
       return textResult({
         checked_branch: prep.currentBranch,
         synced_base: prep.syncBaseBranch,
@@ -334,8 +363,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         args,
       });
       if (!prep.ok) return errorResult(prep.error);
-      // 桌面端确认框由服务端 /api/merge_to_base_branch 统一弹出
-      const mergeResult = await transport.mergeToBase(projectPath, uatBranch);
+      const mergeResult = await transport.mergeToBase(projectPath, uatBranch, prep.approvalToken);
       return textResult({
         checked_branch: prep.currentBranch,
         synced_base: prep.syncBaseBranch,
@@ -425,7 +453,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'git_commit',
-    description: 'Stage all changes and commit with message',
+    description: 'Stage all changes and commit with message. 后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -437,7 +465,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'git_push',
-    description: 'Push current branch to remote',
+    description: 'Push current branch to remote. 后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -448,7 +476,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'git_switch_branch',
-    description: 'Switch to a different branch',
+    description: 'Switch to a different branch. 后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -460,7 +488,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'git_fetch',
-    description: 'Fetch from remote origin',
+    description: 'Fetch from remote origin. 后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -471,7 +499,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'sync_base',
-    description: '同步项目：把基线分支 fetch 后合并进当前分支。对应页面上的同步按钮。',
+    description: '同步项目：把基线分支 fetch 后合并进当前分支。对应页面上的同步按钮。后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -483,7 +511,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'pull',
-    description: '拉取当前分支：git pull origin 当前分支。对应页面上的拉取按钮。',
+    description: '拉取当前分支：git pull origin 当前分支。对应页面上的拉取按钮。后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: { project_path: { type: 'string' } },
@@ -492,7 +520,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'commit_and_push',
-    description: 'Stage all changes, commit with message, then push. Non-atomic: if commit succeeds but push fails, returns isError with a "committed but not pushed" message. Requires advanced capability.',
+    description: 'Stage all changes, commit with message, then push. 合并为一次桌面确认。Non-atomic: if commit succeeds but push fails, returns isError with a "committed but not pushed" message. Requires advanced capability.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -507,7 +535,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'merge_to_test',
-    description: '合并到 test（无需桌面确认弹窗）。合并前会自动检查当前分支、先同步 base 分支，并执行提交数量与干净工作区护栏。',
+    description: '合并到 test。合并前会自动检查当前分支并执行提交数量与干净工作区护栏；同步 base 和合并前会弹出桌面确认框，用户确认前不会执行任何改动。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -523,7 +551,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'merge_to_base',
-    description: '合并到基线分支。合并前自动检查当前分支、先同步 base 分支并执行护栏，最终在桌面端弹窗确认后才执行。',
+    description: '合并到基线分支。合并前自动检查当前分支并执行护栏；同步 base 和合并前会弹出桌面确认框，用户确认前不会执行任何改动。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -538,7 +566,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'merge_to_uat',
-    description: '合并到 UAT（默认目标分支 uat，可用 uat_branch 覆盖）。合并前自动检查当前分支、先同步 base 分支并执行护栏，最终在桌面端弹窗确认后才执行。',
+    description: '合并到 UAT（默认目标分支 uat，可用 uat_branch 覆盖）。合并前自动检查当前分支并执行护栏；同步 base 和合并前会弹出桌面确认框，用户确认前不会执行任何改动。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -554,7 +582,7 @@ export const ADVANCED_TOOLS = [
   },
   {
     name: 'workspace_switch',
-    description: '切换当前活动工作区。',
+    description: '切换当前活动工作区。后端会弹出桌面确认框，用户确认前不会执行。',
     inputSchema: {
       type: 'object',
       properties: {

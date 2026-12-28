@@ -428,8 +428,11 @@ mod tests {
         assert_eq!(config.uat_branch, "staging");
         assert_eq!(config.archived_worktrees, vec!["old-worktree"]);
         assert_eq!(
-            config.worktree_colors.get("feature-a"),
-            Some(&crate::types::WorktreeColor::Red)
+            config
+                .worktree_colors
+                .get("feature-a")
+                .map(|color| color.as_str()),
+            Some("red")
         );
         assert_eq!(config.tags[0].id, "frontend");
     }
@@ -506,7 +509,7 @@ mod tests {
             archived_worktrees: vec!["archived".to_string()],
             worktree_colors: std::collections::HashMap::from([(
                 "round-trip".to_string(),
-                crate::types::WorktreeColor::Blue,
+                crate::types::WorktreeColor::parse("blue").unwrap(),
             )]),
             tags: vec![crate::types::TagDefinition {
                 id: "backend".to_string(),
@@ -529,8 +532,11 @@ mod tests {
         assert_eq!(reloaded.uat_branch, "qa");
         assert_eq!(reloaded.archived_worktrees, vec!["archived"]);
         assert_eq!(
-            reloaded.worktree_colors.get("round-trip"),
-            Some(&crate::types::WorktreeColor::Blue)
+            reloaded
+                .worktree_colors
+                .get("round-trip")
+                .map(|color| color.as_str()),
+            Some("blue")
         );
         assert_eq!(reloaded.tags[0].name, "Backend");
     }

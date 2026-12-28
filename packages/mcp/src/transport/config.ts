@@ -116,17 +116,18 @@ export interface Transport extends BaseTransport {
     message: string,
     authorName?: string,
     authorEmail?: string,
-    skipHooks?: boolean
+    skipHooks?: boolean,
+    approvalToken?: string
   ): Promise<unknown>;
-  pushToRemote(projectPath: string): Promise<unknown>;
+  pushToRemote(projectPath: string, approvalToken?: string): Promise<unknown>;
   switchBranch(projectPath: string, branchName: string): Promise<unknown>;
-  fetchProjectRemote(projectPath: string): Promise<unknown>;
+  fetchProjectRemote(projectPath: string, approvalToken?: string): Promise<unknown>;
   // 新增写/同步方法
   pullCurrentBranch(projectPath: string): Promise<unknown>;
-  syncWithBase(projectPath: string, baseBranch: string): Promise<unknown>;
-  mergeToTest(projectPath: string, testBranch: string): Promise<unknown>;
-  mergeToBase(projectPath: string, baseBranch: string): Promise<unknown>;
-  requestConfirm(action: string, summary: string): Promise<void>;
+  syncWithBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown>;
+  mergeToTest(projectPath: string, testBranch: string, approvalToken?: string): Promise<unknown>;
+  mergeToBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown>;
+  requestConfirm(action: string, summary: string): Promise<string | void>;
   createWorkspace(name: string, path: string): Promise<unknown>;
   removeWorkspace(path: string): Promise<unknown>;
   restoreWorktree(name: string): Promise<unknown>;

@@ -211,6 +211,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   const stepStartedAtRef = useRef<number | null>(null);
   const lastProgressStepRef = useRef<string | null>(null);
   const progressGenRef = useRef(0);
+  const acceptProgressRef = useRef(false);
   const hardTimeoutRejectRef = useRef<((err: Error) => void) | null>(null);
 
 
@@ -256,7 +257,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
         const incoming = payload.path.replace(/\\/g, '/');
         const local = projectPath.replace(/\\/g, '/');
         if (incoming !== local) return;
-        if (!activeActionRef.current && !fetchingSyncingRef.current && !committingRef.current && !isProjectGitBusy(projectPath)) return;
+        if (!acceptProgressRef.current && !activeActionRef.current && !fetchingSyncingRef.current && !committingRef.current) return;
         if (payload.step !== lastProgressStepRef.current) {
           lastProgressStepRef.current = payload.step;
           stepStartedAtRef.current = Date.now();
@@ -283,6 +284,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     stepStartedAtRef.current = startedAt;
     lastProgressStepRef.current = null;
     activeActionRef.current = null;
+    acceptProgressRef.current = false;
     setActiveAction(null);
     setMergeStep(null);
     setProgressDone(false);
@@ -294,6 +296,13 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     !generatingMessage && (activeAction !== null || fetchingSyncing || committing || queueState.busy);
   const isCancelling = queueState.cancelling;
   const progressVisible = Boolean(mergeStep || fetchingSyncing || queueState.busy);
+
+  useEffect(() => {
+    if (queueState.busy || activeAction || fetchingSyncing || committing || progressDone) return;
+    if (!mergeStep) return;
+    acceptProgressRef.current = false;
+    setMergeStep(null);
+  }, [queueState.busy, activeAction, fetchingSyncing, committing, progressDone, mergeStep]);
 
   const handleCancelActiveOp = useCallback(() => {
     if (!canCancelActiveOp || isCancelling) return;
@@ -375,6 +384,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
     progressStartedAtRef.current = now;
     stepStartedAtRef.current = now;
     lastProgressStepRef.current = step;
+    acceptProgressRef.current = true;
     setProgressDone(false);
     setDisplayPercent(10);
     setElapsedSeconds(0);
@@ -385,6 +395,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
   };
   const completeProgress = (gen: number) => {
     if (progressGenRef.current !== gen) return;
+    acceptProgressRef.current = false;
     setProgressDone(true);
     clearTimeout(mergeProgressTimerRef.current);
     mergeProgressTimerRef.current = setTimeout(() => {
@@ -497,10 +508,11 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
 
       autoRefreshInFlightRef.current = true;
       try {
-        await Promise.all([
-          onSilentRefreshRef.current?.(),
-          loadStats(true),
-        ]);
+        // Each project card refreshes its own diff stats. Triggering a
+        // workspace-wide reload here ran one full worktree/main scan per
+        // card (every 15s in the grid) and was the main source of slow
+        // "Loading" periods. Workspace data refreshes on explicit actions.
+        await loadStats(true);
       } finally {
         autoRefreshInFlightRef.current = false;
       }

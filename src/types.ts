@@ -79,7 +79,7 @@ export interface MainWorkspaceStatus {
   projects: MainProjectStatus[];
 }
 
-export type WorktreeColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
+export type WorktreeColor = string;
 
 // Worktree types
 export interface WorktreeListItem {

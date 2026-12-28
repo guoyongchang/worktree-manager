@@ -847,47 +847,15 @@ fn check_executable(name: &str) -> Option<String> {
 }
 
 fn detect_git() -> Vec<DetectedTool> {
-    let mut results = Vec::new();
-
-    if let Some(path) = check_executable("git") {
-        results.push(DetectedTool {
+    crate::utils::discover_git_executable_paths()
+        .into_iter()
+        .map(|path| DetectedTool {
             id: "git".into(),
             name: "Git".into(),
             path,
             icon: None,
-        });
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let candidates = [
-            (r"C:\Program Files\Git\cmd\git.exe", "Git (Program Files)"),
-            (r"C:\Program Files (x86)\Git\cmd\git.exe", "Git (x86)"),
-        ];
-        for (p, name) in &candidates {
-            if std::path::Path::new(p).exists() && !results.iter().any(|r| r.path == *p) {
-                results.push(DetectedTool {
-                    id: "git".into(),
-                    name: name.to_string(),
-                    path: p.to_string(),
-                    icon: None,
-                });
-            }
-        }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let p = format!(r"{}\Programs\Git\cmd\git.exe", local);
-            if std::path::Path::new(&p).exists() && !results.iter().any(|r| r.path == p) {
-                results.push(DetectedTool {
-                    id: "git".into(),
-                    name: "Git (User)".into(),
-                    path: p,
-                    icon: None,
-                });
-            }
-        }
-    }
-
-    results
+        })
+        .collect()
 }
 
 fn detect_terminals() -> Vec<DetectedTool> {

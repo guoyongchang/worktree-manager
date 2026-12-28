@@ -23,6 +23,7 @@ import {
 import type { VoiceStatus, StagingState } from '../hooks/useVoiceInput';
 import type { TerminalTab } from '../types';
 import { copyText } from '../lib/clipboard';
+import { reorderPaths } from '../lib/terminalTabs';
 import { isTauri } from '@/lib/backend';
 import {
   Tooltip,
@@ -304,6 +305,7 @@ interface TerminalPanelProps {
   onRevealInFinder?: (path: string) => void;
   selectedEditor?: string;
   searchRequestNonce?: number;
+  onReorderTabs?: (orderedPaths: string[]) => void;
 }
 
 export const TerminalPanel: FC<TerminalPanelProps> = ({
@@ -343,6 +345,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
   onRevealInFinder,
   selectedEditor,
   searchRequestNonce = 0,
+  onReorderTabs,
 }) => {
   // Derive effective fullscreen state: new fullscreenMode prop takes priority over legacy isFullscreen
   const isFullscreen = fullscreenMode ? fullscreenMode === 'full' : isFullscreenProp;
@@ -364,6 +367,8 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
   const lastExternalSearchNonceRef = useRef(searchRequestNonce);
   const [showGpuFallback, setShowGpuFallback] = useState(false);
   const gpuFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [draggingPath, setDraggingPath] = useState<string | null>(null);
+  const [dropPath, setDropPath] = useState<string | null>(null);
 
   // Long-press support for terminal tab context menus on touch devices
   const tabLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -502,7 +507,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
         </div>
       )}
       {/* Header with tabs */}
-      <div className="flex items-center bg-[var(--color-bg-surface)] select-none shrink-0 border-b border-[var(--color-border)]/50">
+      <div className={`flex ${visible ? 'items-start' : 'items-center'} bg-[var(--color-bg-surface)] select-none shrink-0 border-b border-[var(--color-border)]/50`}>
         <div
           className="flex items-center gap-2 px-3 py-1.5 text-sm text-[var(--color-text-secondary)] cursor-pointer hover:bg-[var(--color-bg-elevated)]/50 transition-colors"
           onClick={onToggle}
@@ -521,16 +526,41 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
           </span>
           <ChevronIcon expanded={visible} className="w-3 h-3 text-[var(--color-text-muted)]" />
         </div>
-        {/* Project tabs - horizontal scroll */}
-        <div className="flex-1 overflow-x-auto scrollbar-thin scrollbar-thumb-slate-600">
-          <div className="flex items-center gap-0.5 px-1">
+        <div className={`flex-1 min-w-0 ${visible ? 'max-h-24 overflow-y-auto' : 'overflow-x-auto scrollbar-thin scrollbar-thumb-slate-600'}`}>
+          <div className={`flex items-center gap-0.5 px-1 ${visible ? 'flex-wrap py-0.5' : ''}`}>
             {terminalTabs.map(tab => {
               const isActive = activeTerminalTab === tab.path;
               const isActivated = activatedTerminals.has(tab.path);
               return (
                 <div
                   key={tab.path}
-                  className={`group px-2 py-1.5 text-xs font-medium whitespace-nowrap rounded-t transition-colors flex items-center gap-1 cursor-pointer ${isActive
+                  draggable={Boolean(onReorderTabs) && visible && !IS_MOBILE}
+                  onDragStart={(e) => {
+                    if ((e.target as HTMLElement).closest('[data-tab-close]')) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.setData('text/plain', tab.path);
+                    e.dataTransfer.effectAllowed = 'move';
+                    setDraggingPath(tab.path);
+                  }}
+                  onDragEnd={() => { setDraggingPath(null); setDropPath(null); }}
+                  onDragOver={(e) => {
+                    if (!onReorderTabs) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    setDropPath(tab.path);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const from = e.dataTransfer.getData('text/plain') || draggingPath;
+                    if (from && from !== tab.path && onReorderTabs) {
+                      onReorderTabs(reorderPaths(terminalTabs.map((item) => item.path), from, tab.path));
+                    }
+                    setDraggingPath(null);
+                    setDropPath(null);
+                  }}
+                  className={`group px-2 py-1.5 text-xs font-medium whitespace-nowrap rounded-t transition-colors flex items-center gap-1 shrink-0 ${onReorderTabs && visible && !IS_MOBILE ? 'cursor-grab' : 'cursor-pointer'} ${draggingPath === tab.path ? 'opacity-40' : ''} ${dropPath === tab.path && draggingPath && draggingPath !== tab.path ? 'ring-1 ring-[var(--color-accent)]' : ''} ${isActive
                     ? 'bg-[var(--color-bg-base)] text-[var(--color-accent)] border-t border-l border-r border-[var(--color-border)]'
                     : isActivated
                       ? 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]/50'
@@ -561,6 +591,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <span
+                            data-tab-close=""
                             className={`w-5 h-5 ml-1 flex items-center justify-center rounded-full transition-colors ${terminalRefsMap.current.get(tab.path)?.isInitializing()
                               ? 'opacity-40 cursor-not-allowed'
                               : 'hover:bg-[var(--color-border)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] cursor-pointer'

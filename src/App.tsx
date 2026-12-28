@@ -92,6 +92,18 @@ function App() {
 
   useEffect(() => {
     if (!isTauri()) return;
+    try {
+      const saved = JSON.parse(localStorage.getItem('tool_paths') || '{}') as { git?: unknown };
+      if (typeof saved.git === 'string' && saved.git.trim()) {
+        callBackend('set_git_path', { path: saved.git.trim() }).catch(() => {});
+      }
+    } catch {
+      // Ignore malformed local settings; backend auto-detects git.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
     let cancelled = false;
 
     callBackend<CrashReport | null>('get_crash_report')
@@ -324,6 +336,7 @@ function App() {
                   onTerminalTabClick={terminalHook.handleTerminalTabClick}
                   onTerminalTabContextMenu={handleTerminalTabContextMenu}
                   onCloseTerminalTab={terminalHook.handleCloseTerminalTab}
+                  onReorderTerminalTabs={terminalHook.reorderTerminalTabs}
                   onCloseAllTerminalTabs={terminalHook.handleCloseAllTerminalTabs}
                   clientId={terminalHook.clientId}
                   voiceStatus={voice.voiceStatus}
@@ -381,6 +394,10 @@ function App() {
                 y={actions.contextMenu.y}
                 onClose={() => actions.setContextMenu(null)}
                 onArchive={() => actions.openArchiveModal(actions.contextMenu!.worktree)}
+                currentColor={actions.contextMenu.worktree.color}
+                onSetColor={(color) => {
+                  void workspace.updateWorktreeColor(actions.contextMenu!.worktree.name, color);
+                }}
               />
             )}
 
@@ -389,10 +406,16 @@ function App() {
                 x={terminalTabMenu.x}
                 y={terminalTabMenu.y}
                 onClose={() => setTerminalTabMenu(null)}
-                onDuplicate={() => {
-                  terminalHook.handleDuplicateTerminal(terminalTabMenu.path);
+                onDuplicate={(name) => {
+                  terminalHook.handleDuplicateTerminal(terminalTabMenu.path, name);
                   setTerminalTabMenu(null);
                 }}
+                onRename={(name) => {
+                  terminalHook.handleRenameTerminalTab(terminalTabMenu.path, name);
+                  setTerminalTabMenu(null);
+                }}
+                defaultDuplicateName={terminalHook.previewDuplicateName(terminalTabMenu.path)}
+                currentName={terminalTabMenu.name}
                 onCloseTab={() => {
                   terminalHook.handleCloseTerminalTab(terminalTabMenu.path);
                   setTerminalTabMenu(null);

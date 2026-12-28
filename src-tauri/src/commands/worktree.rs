@@ -3601,11 +3601,14 @@ mod tests {
         update_worktree_color_impl(
             &label,
             "remote_folder".to_string(),
-            Some(crate::types::WorktreeColor::Blue),
+            Some(crate::types::WorktreeColor::parse("#4CAF50").unwrap()),
         )
         .expect("set color");
         let listed = list_worktrees_impl(&label, false).expect("list colored worktree");
-        assert_eq!(listed[0].color, Some(crate::types::WorktreeColor::Blue));
+        assert_eq!(
+            listed[0].color.as_ref().map(|color| color.as_str()),
+            Some("#4caf50")
+        );
 
         update_worktree_color_impl(&label, "remote_folder".to_string(), None)
             .expect("remove color");
@@ -4336,13 +4339,16 @@ mod tests {
         update_worktree_color_impl(
             &label,
             "feature".to_string(),
-            Some(crate::types::WorktreeColor::Green),
+            Some(crate::types::WorktreeColor::parse("green").unwrap()),
         )
         .expect("update worktree color");
         let saved = load_workspace_config(&workspace.path().to_string_lossy());
         assert_eq!(
-            saved.worktree_colors.get("feature"),
-            Some(&crate::types::WorktreeColor::Green)
+            saved
+                .worktree_colors
+                .get("feature")
+                .map(|color| color.as_str()),
+            Some("green")
         );
         assert_eq!(
             archive_worktree_impl(&label, "feature".to_string()).unwrap_err(),

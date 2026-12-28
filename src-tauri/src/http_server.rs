@@ -2399,7 +2399,14 @@ async fn h_install_mcp_client(Json(payload): Json<serde_json::Value>) -> Respons
 async fn h_request_mcp_confirm(Json(payload): Json<serde_json::Value>) -> Response {
     let action = payload["action"].as_str().unwrap_or("").to_string();
     let summary = payload["summary"].as_str().unwrap_or("").to_string();
-    result_ok(crate::commands::mcp::request_mcp_confirm(action, summary).await)
+    match crate::commands::mcp::request_mcp_confirm_token(action, summary).await {
+        Ok(token) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "approval_token": token })),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
 }
 
 async fn h_resolve_mcp_confirm(Json(payload): Json<serde_json::Value>) -> Response {
@@ -2415,7 +2422,11 @@ async fn confirmed_worktree_action(
     summary: String,
     run: impl FnOnce(&str, String) -> Result<(), String>,
 ) -> Response {
-    if let Err(error) = crate::commands::mcp::request_mcp_confirm(action.to_string(), summary).await
+    let token = headers
+        .get("x-wtm-mcp-approval")
+        .and_then(|value| value.to_str().ok());
+    if let Err(error) =
+        crate::commands::mcp::ensure_mcp_confirmed(token, action.to_string(), summary).await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -6375,6 +6386,38 @@ mod http_server_coverage_tests {
                 "/api/merge_to_base_branch",
                 json!({"path": "/tmp/wm-mcp-nonexistent-repo", "base_branch": "main"}).to_string(),
             ),
+            (
+                "/api/switch_workspace",
+                json!({"path": "/tmp/wm-mcp-nonexistent-ws"}).to_string(),
+            ),
+            (
+                "/api/commit_all",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "message": "test"}).to_string(),
+            ),
+            (
+                "/api/push_to_remote",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/switch_branch",
+                json!({"request": {"project_path": "/tmp/wm-mcp-nonexistent-repo", "branch": "feat"}}).to_string(),
+            ),
+            (
+                "/api/fetch_project_remote",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/pull_current_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/sync_with_base_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "base_branch": "uat"}).to_string(),
+            ),
+            (
+                "/api/merge_to_test_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "test_branch": "test"}).to_string(),
+            ),
         ];
         for (uri, payload) in confirm_cases {
             let resp = router
@@ -6397,37 +6440,6 @@ mod http_server_coverage_tests {
             )
             .await;
         }
-
-        // 5b. merge_to_test_branch must NOT require desktop confirmation (reaches git error directly)
-        let resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/merge_to_test_branch")
-                    .header(header::HOST, "127.0.0.1:42819")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"path": "/tmp/wm-mcp-nonexistent-repo", "test_branch": "test"})
-                            .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let test_merge_status = resp.status();
-        let test_merge_body = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert_eq!(test_merge_status, StatusCode::BAD_REQUEST);
-        assert!(
-            !test_merge_body.contains("桌面端未打开"),
-            "merge_to_test_branch must not trigger desktop confirmation, got: {test_merge_body}"
-        );
 
         // 5b-2. Real repo checked out on `test`: merge_to_base_branch("uat") must be rejected
         //       as a protected source branch BEFORE triggering desktop confirmation,

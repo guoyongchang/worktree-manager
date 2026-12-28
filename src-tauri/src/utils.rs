@@ -12,6 +12,9 @@ use crate::types::ScannedFolder;
 
 // Custom git path set by user (empty = auto-detect)
 static CUSTOM_GIT_PATH: Mutex<String> = Mutex::new(String::new());
+// Last auto-detected git executable. Re-validated before every command so a
+// removed/moved git installation triggers a fresh discovery.
+static RESOLVED_GIT_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) const GIT_CANCELLED: &str = "已取消";
 pub(crate) const GIT_CANCEL_POLL: Duration = Duration::from_millis(200);
@@ -62,65 +65,162 @@ pub(crate) fn set_custom_git_path(path: &str) {
         *p = path.to_string();
         log::info!("[git] Custom git path set to: '{}'", path);
     }
+    if let Ok(mut cached) = RESOLVED_GIT_PATH.lock() {
+        *cached = None;
+    }
+}
+
+fn is_executable_git_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn git_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "git.exe"
+    } else {
+        "git"
+    }
+}
+
+/// Directories searched for git, in priority order.
+fn git_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_path_list = |value: Option<&str>| {
+        let Some(value) = value else { return };
+        for dir in std::env::split_paths(value) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    };
+
+    push_path_list(std::env::var("PATH").ok().as_deref());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let user_env = get_user_env();
+        push_path_list(user_env.get("PATH").map(String::as_str));
+    }
+
+    let common = [
+        // Prefer real package-manager installs over the macOS xcrun shim.
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/local/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from(r"C:\Program Files\Git\cmd"),
+        PathBuf::from(r"C:\Program Files\Git\bin"),
+        PathBuf::from(r"C:\Program Files (x86)\Git\cmd"),
+        PathBuf::from(r"C:\Program Files (x86)\Git\bin"),
+    ];
+    for dir in common {
+        if dir.exists() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join(r"Programs\Git\cmd");
+        if dir.exists() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// System git candidates found in PATH and common install locations.
+/// Used by settings detection; does not include the user's custom path.
+pub(crate) fn discover_git_executable_paths() -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let exe = git_exe_name();
+    for dir in git_search_dirs() {
+        let candidate = dir.join(exe);
+        if is_executable_git_file(&candidate) {
+            let value = candidate.to_string_lossy().into_owned();
+            if !found.contains(&value) {
+                found.push(value);
+            }
+        }
+    }
+    found
+}
+
+fn resolve_custom_git(custom: &str) -> Option<String> {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let looks_like_path = trimmed.contains('/')
+        || trimmed.contains('\\')
+        || path.is_absolute()
+        || (cfg!(target_os = "windows") && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+    if looks_like_path {
+        return is_executable_git_file(path).then(|| trimmed.to_string());
+    }
+    for dir in git_search_dirs() {
+        let candidate = dir.join(trimmed);
+        if is_executable_git_file(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 /// Get the resolved git executable path.
+///
+/// A configured custom path is validated on every call; if it is missing or not
+/// executable we fall back to the auto-detected path. The auto-detected path is
+/// also re-validated and re-discovered on every call when the cached binary is gone.
 fn resolve_git_path() -> String {
-    // Check custom path first
     if let Ok(custom) = CUSTOM_GIT_PATH.lock() {
-        if !custom.is_empty() {
-            return custom.clone();
+        let custom = custom.clone();
+        if !custom.trim().is_empty() {
+            if let Some(path) = resolve_custom_git(&custom) {
+                return path;
+            }
+            log::debug!(
+                "[git] Configured git path '{}' is not executable; re-detecting",
+                custom
+            );
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::sync::OnceLock;
-        static DETECTED_GIT: OnceLock<String> = OnceLock::new();
-        DETECTED_GIT
-            .get_or_init(|| {
-                // Try "git" from PATH first
-                #[allow(unused_mut)]
-                let mut check = std::process::Command::new("git");
-                check
-                    .arg("--version")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    check.creation_flags(CREATE_NO_WINDOW);
-                }
-                if check.status().is_ok() {
-                    return "git".to_string();
-                }
-                let candidates = [
-                    r"C:\Program Files\Git\cmd\git.exe",
-                    r"C:\Program Files (x86)\Git\cmd\git.exe",
-                ];
-                for path in &candidates {
-                    if std::path::Path::new(path).exists() {
-                        log::info!("[git] Found git at: {}", path);
-                        return path.to_string();
-                    }
-                }
-                if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    let p = format!(r"{}\Programs\Git\cmd\git.exe", local);
-                    if std::path::Path::new(&p).exists() {
-                        log::info!("[git] Found git at: {}", p);
-                        return p;
-                    }
-                }
-                log::warn!("[git] git not found in PATH or common locations, using 'git'");
-                "git".to_string()
-            })
-            .clone()
+    if let Ok(cached) = RESOLVED_GIT_PATH.lock() {
+        if let Some(path) = cached.as_ref() {
+            if is_executable_git_file(Path::new(path)) {
+                return path.clone();
+            }
+        }
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        "git".to_string()
+    if let Some(found) = discover_git_executable_paths().into_iter().next() {
+        if let Ok(mut cached) = RESOLVED_GIT_PATH.lock() {
+            if cached.as_deref() != Some(found.as_str()) {
+                log::info!("[git] Using git executable: {}", found);
+                *cached = Some(found.clone());
+            }
+        }
+        return found;
     }
+
+    if let Ok(mut cached) = RESOLVED_GIT_PATH.lock() {
+        *cached = None;
+    }
+    "git".to_string()
 }
 
 /// Get the user's login shell path.
@@ -408,6 +508,26 @@ pub(crate) fn run_command_with_timeout_opts(
     timeout: Duration,
     cancel_since: Option<(&Path, u64)>,
 ) -> Result<Output, String> {
+    run_command_with_timeout_inner(cmd, label, timeout, cancel_since, true)
+}
+
+/// Same timeout/cancellation handling without the per-command info logs.
+/// Used for high-frequency read-only queries such as listing hundreds of repos.
+pub(crate) fn run_command_with_timeout_quiet(
+    cmd: &mut Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
+    run_command_with_timeout_inner(cmd, label, timeout, None, false)
+}
+
+fn run_command_with_timeout_inner(
+    cmd: &mut Command,
+    label: &str,
+    timeout: Duration,
+    cancel_since: Option<(&Path, u64)>,
+    verbose: bool,
+) -> Result<Output, String> {
     let start = Instant::now();
     let args_for_log: Vec<String> = cmd
         .get_args()
@@ -419,12 +539,14 @@ pub(crate) fn run_command_with_timeout_opts(
             .map(|(repo_path, start_gen)| is_git_cancelled_since(repo_path, start_gen))
             .unwrap_or(false)
     };
-    log::info!(
-        "[git:{}] starting: args={:?}, cwd='{}'",
-        label,
-        args_for_log,
-        cwd
-    );
+    if verbose {
+        log::info!(
+            "[git:{}] starting: args={:?}, cwd='{}'",
+            label,
+            args_for_log,
+            cwd
+        );
+    }
 
     if is_cancelled() {
         return Err(GIT_CANCELLED.to_string());
@@ -494,14 +616,16 @@ pub(crate) fn run_command_with_timeout_opts(
                 let stderr = stderr_reader.collect(drain_deadline);
                 let exit_code = exit_code_for_log(&status);
                 let elapsed_ms = start.elapsed().as_millis();
-                log::info!(
-                    "[git:{}] finished: args={:?}, cwd='{}', elapsed_ms={}, exit_code={}",
-                    label,
-                    args_for_log,
-                    cwd,
-                    elapsed_ms,
-                    exit_code
-                );
+                if verbose {
+                    log::info!(
+                        "[git:{}] finished: args={:?}, cwd='{}', elapsed_ms={}, exit_code={}",
+                        label,
+                        args_for_log,
+                        cwd,
+                        elapsed_ms,
+                        exit_code
+                    );
+                }
                 if !status.success() {
                     log::error!(
                         "[git:{}] failed: args={:?}, cwd='{}', elapsed_ms={}, exit_code={}, stderr='{}'",
@@ -890,6 +1014,46 @@ mod tests {
     #[test]
     fn truncate_log_text_handles_zero_limit() {
         assert_eq!(truncate_log_text("anything", 0), "");
+    }
+
+    #[serial]
+    #[test]
+    fn git_path_uses_valid_custom_path_and_falls_back_when_missing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let fake_git = temp.path().join(if cfg!(target_os = "windows") {
+            "git.exe"
+        } else {
+            "git"
+        });
+        std::fs::write(&fake_git, b"#!/bin/sh\n").expect("write fake git");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        set_custom_git_path(&fake_git.to_string_lossy());
+        assert_eq!(resolve_git_path(), fake_git.to_string_lossy());
+
+        set_custom_git_path("/definitely/missing/git-binary");
+        let fallback = resolve_git_path();
+        assert_ne!(fallback, "/definitely/missing/git-binary");
+        assert!(
+            discover_git_executable_paths().contains(&fallback) || fallback == "git",
+            "expected a discovered git executable, got {fallback}"
+        );
+
+        // A cached auto-detected path that disappeared must be re-discovered too.
+        *RESOLVED_GIT_PATH.lock().unwrap() = Some("/definitely/missing/cached-git".to_string());
+        let rediscovered = resolve_git_path();
+        assert_ne!(rediscovered, "/definitely/missing/cached-git");
+        assert!(
+            discover_git_executable_paths().contains(&rediscovered) || rediscovered == "git",
+            "expected rediscovery after cached git disappeared, got {rediscovered}"
+        );
+        set_custom_git_path("");
+        *RESOLVED_GIT_PATH.lock().unwrap() = Some(rediscovered);
+        set_custom_git_path("");
     }
 
     #[serial]

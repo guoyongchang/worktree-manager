@@ -38,7 +38,7 @@ The desktop app exposes two permissions. The MCP process reads `capability_level
 | Level | What's available | Requires |
 |-------|-----------------|----------|
 | `read` | Workspace, worktree, branch, and diff reads | Desktop app for branch/diff tools |
-| `operate` | Everything in `read`, plus create, commit, merge, and other writes | Desktop app. Archive, restore, and delete wait for the desktop confirmation dialog |
+| `operate` | Everything in `read`, plus create, commit, merge, and other writes | Desktop app. Every mutating tool waits for the desktop confirmation dialog; read tools do not |
 
 Older configs may still say `core`, `details`, or `advanced`. Those are read as `read`, `read`, and `operate`.
 
@@ -254,7 +254,9 @@ A release publishes this package only when `packages/mcp` changed since the prev
 
 ### Confirmations
 
-`worktree_archive`, `worktree_restore`, and `worktree_delete_archived` are gated by the desktop app. The tool call blocks until the user confirms in a dialog and fails on cancel or timeout. They cannot be executed without the desktop app running.
+Every mutating MCP tool — worktree/workspace create, archive, restore, delete, deploy, switch, merge, commit, push, pull, fetch, sync, and branch switch — is gated server-side by the desktop app. The tool call blocks until the user confirms in a dialog and fails on cancel, timeout, or when the desktop app is not running. Read-only tools (`workspace_list`, `worktree_list`, `get_active_workspace`, status/diff/branch queries) do not prompt.
+
+Multi-step tools (`merge_to_test`, `merge_to_base`, `merge_to_uat`, `commit_and_push`) show one confirmation and reuse a short-lived server-issued approval token for their internal git calls, so the user is not prompted twice for the same operation.
 
 ---
 

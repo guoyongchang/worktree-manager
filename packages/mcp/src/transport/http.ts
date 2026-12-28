@@ -49,6 +49,10 @@ export class HttpTransport implements Transport {
     return getHttpTransportTimeouts();
   }
 
+  private approvalConfig(approvalToken?: string): { headers?: Record<string, string> } {
+    return approvalToken ? { headers: { 'x-wtm-mcp-approval': approvalToken } } : {};
+  }
+
   async isAvailable(): Promise<boolean> {
     try {
       const response = await this.client.post('/get_current_workspace', {}, { timeout: 3000 });
@@ -74,7 +78,7 @@ export class HttpTransport implements Transport {
   }
 
   async switchWorkspace(path: string): Promise<unknown> {
-    const res = await this.client.post('/switch_workspace', { path }, { timeout: this.timeouts().commandMs });
+    const res = await this.client.post('/switch_workspace', { path }, { timeout: this.timeouts().confirmMs });
     return res.data;
   }
 
@@ -134,18 +138,26 @@ export class HttpTransport implements Transport {
     message: string,
     authorName?: string,
     authorEmail?: string,
-    skipHooks?: boolean
+    skipHooks?: boolean,
+    approvalToken?: string
   ): Promise<unknown> {
     const body: Record<string, unknown> = { path: projectPath, message };
     if (authorName) body.author_name = authorName;
     if (authorEmail) body.author_email = authorEmail;
     if (typeof skipHooks === 'boolean') body.skip_hooks = skipHooks;
-    const res = await this.client.post('/commit_all', body, { timeout: this.timeouts().commandMs });
+    const res = await this.client.post('/commit_all', body, {
+      timeout: this.timeouts().confirmMs,
+      ...this.approvalConfig(approvalToken),
+    });
     return res.data;
   }
 
-  async pushToRemote(projectPath: string): Promise<unknown> {
-    const res = await this.client.post('/push_to_remote', { path: projectPath }, { timeout: this.timeouts().commandMs });
+  async pushToRemote(projectPath: string, approvalToken?: string): Promise<unknown> {
+    const res = await this.client.post(
+      '/push_to_remote',
+      { path: projectPath },
+      { timeout: this.timeouts().confirmMs, ...this.approvalConfig(approvalToken) }
+    );
     return res.data;
   }
 
@@ -153,54 +165,56 @@ export class HttpTransport implements Transport {
     const res = await this.client.post(
       '/switch_branch',
       { request: { project_path: projectPath, branch: branchName } },
-      { timeout: this.timeouts().commandMs }
-    );
-    return res.data;
-  }
-
-  async fetchProjectRemote(projectPath: string): Promise<unknown> {
-    const res = await this.client.post(
-      '/fetch_project_remote',
-      { path: projectPath },
-      { timeout: this.timeouts().commandMs }
-    );
-    return res.data;
-  }
-
-  async pullCurrentBranch(projectPath: string): Promise<unknown> {
-    const res = await this.client.post('/pull_current_branch', { path: projectPath }, { timeout: this.timeouts().commandMs });
-    return res.data;
-  }
-
-  async syncWithBase(projectPath: string, baseBranch: string): Promise<unknown> {
-    const res = await this.client.post(
-      '/sync_with_base_branch',
-      { path: projectPath, base_branch: baseBranch },
-      { timeout: this.timeouts().commandMs }
-    );
-    return res.data;
-  }
-
-  async mergeToTest(projectPath: string, testBranch: string): Promise<unknown> {
-    const res = await this.client.post(
-      '/merge_to_test_branch',
-      { path: projectPath, test_branch: testBranch },
-      { timeout: this.timeouts().commandMs }
-    );
-    return res.data;
-  }
-
-  async mergeToBase(projectPath: string, baseBranch: string): Promise<unknown> {
-    const res = await this.client.post(
-      '/merge_to_base_branch',
-      { path: projectPath, base_branch: baseBranch },
       { timeout: this.timeouts().confirmMs }
     );
     return res.data;
   }
 
-  async requestConfirm(action: string, summary: string): Promise<void> {
-    await this.client.post('/mcp/request_confirm', { action, summary }, { timeout: this.timeouts().confirmMs });
+  async fetchProjectRemote(projectPath: string, approvalToken?: string): Promise<unknown> {
+    const res = await this.client.post(
+      '/fetch_project_remote',
+      { path: projectPath },
+      { timeout: this.timeouts().confirmMs, ...this.approvalConfig(approvalToken) }
+    );
+    return res.data;
+  }
+
+  async pullCurrentBranch(projectPath: string): Promise<unknown> {
+    const res = await this.client.post('/pull_current_branch', { path: projectPath }, { timeout: this.timeouts().confirmMs });
+    return res.data;
+  }
+
+  async syncWithBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown> {
+    const res = await this.client.post(
+      '/sync_with_base_branch',
+      { path: projectPath, base_branch: baseBranch },
+      { timeout: this.timeouts().confirmMs, ...this.approvalConfig(approvalToken) }
+    );
+    return res.data;
+  }
+
+  async mergeToTest(projectPath: string, testBranch: string, approvalToken?: string): Promise<unknown> {
+    const res = await this.client.post(
+      '/merge_to_test_branch',
+      { path: projectPath, test_branch: testBranch },
+      { timeout: this.timeouts().confirmMs, ...this.approvalConfig(approvalToken) }
+    );
+    return res.data;
+  }
+
+  async mergeToBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown> {
+    const res = await this.client.post(
+      '/merge_to_base_branch',
+      { path: projectPath, base_branch: baseBranch },
+      { timeout: this.timeouts().confirmMs, ...this.approvalConfig(approvalToken) }
+    );
+    return res.data;
+  }
+
+  async requestConfirm(action: string, summary: string): Promise<string | void> {
+    const res = await this.client.post('/mcp/request_confirm', { action, summary }, { timeout: this.timeouts().confirmMs });
+    const token = res.data?.approval_token;
+    return typeof token === 'string' ? token : undefined;
   }
 
   async createWorkspace(name: string, path: string): Promise<unknown> {

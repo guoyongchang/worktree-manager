@@ -318,15 +318,60 @@ pub fn default_linked_workspace_items() -> Vec<String> {
     vec![]
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum WorktreeColor {
-    Red,
-    Orange,
-    Yellow,
-    Green,
-    Blue,
-    Purple,
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WorktreeColor(String);
+
+impl WorktreeColor {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        const NAMED: &[&str] = &["red", "orange", "yellow", "green", "blue", "purple"];
+        if NAMED.contains(&trimmed) {
+            return Ok(Self(trimmed.to_string()));
+        }
+        if is_hex_color(trimmed) {
+            return Ok(Self(expand_hex(trimmed)));
+        }
+        Err(format!("Invalid color: {raw}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for WorktreeColor {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<WorktreeColor> for String {
+    fn from(value: WorktreeColor) -> Self {
+        value.0
+    }
+}
+
+fn is_hex_color(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('#') else {
+        return false;
+    };
+    (rest.len() == 3 || rest.len() == 6) && rest.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn expand_hex(raw: &str) -> String {
+    let body = &raw[1..];
+    if body.len() == 3 {
+        let chars: Vec<char> = body.chars().collect();
+        return format!(
+            "#{}{}{}{}{}{}",
+            chars[0], chars[0], chars[1], chars[1], chars[2], chars[2]
+        )
+        .to_ascii_lowercase();
+    }
+    format!("#{body}").to_ascii_lowercase()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -556,7 +601,7 @@ pub struct DeployProjectError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthRateLimiter, NonceCache, WorkspaceConfig};
+    use super::{AuthRateLimiter, NonceCache, WorkspaceConfig, WorktreeColor};
     use serial_test::serial;
 
     #[serial]
@@ -602,5 +647,14 @@ mod tests {
 
         assert_eq!(config.linked_workspace_items, vec!["CLAUDE.md"]);
         assert!(config.vault_linked_workspace_items.is_empty());
+    }
+
+    #[test]
+    fn worktree_color_accepts_named_and_hex_and_rejects_garbage() {
+        assert_eq!(WorktreeColor::parse("blue").unwrap().as_str(), "blue");
+        assert_eq!(WorktreeColor::parse("#AbC").unwrap().as_str(), "#aabbcc");
+        assert!(WorktreeColor::parse("pink").is_err());
+        let parsed: WorktreeColor = serde_json::from_str("\"#4CAF50\"").unwrap();
+        assert_eq!(parsed.as_str(), "#4caf50");
     }
 }

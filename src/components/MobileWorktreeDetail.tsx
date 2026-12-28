@@ -53,6 +53,7 @@ interface MobileWorktreeDetailProps {
     onTerminalTabClick?: (path: string) => void;
     onTerminalTabContextMenu?: (e: React.MouseEvent, path: string, name: string) => void;
     onCloseTerminalTab?: (path: string) => void;
+    onReorderTerminalTabs?: (orderedPaths: string[]) => void;
     onCloseAllTerminalTabs?: () => void;
     clientId?: string;
     voiceStatus?: VoiceStatus;
@@ -105,6 +106,7 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
     onTerminalTabClick,
     onTerminalTabContextMenu,
     onCloseTerminalTab,
+    onReorderTerminalTabs,
     onCloseAllTerminalTabs,
     clientId,
     voiceStatus,
@@ -444,6 +446,7 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                     onTabClick={(path) => onTerminalTabClick?.(path)}
                                     onTabContextMenu={(e, path, name) => onTerminalTabContextMenu?.(e, path, name)}
                                     onCloseTab={(path) => onCloseTerminalTab?.(path)}
+                                    onReorderTabs={onReorderTerminalTabs}
                                     onCloseAllTabs={() => onCloseAllTerminalTabs?.()}
                                     onToggle={() => { }}
                                     onCollapse={toggleTerminalFullscreen}

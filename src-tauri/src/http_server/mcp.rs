@@ -20,6 +20,14 @@ use super::{
     normalize_path, result_json, result_ok,
     routing::h_mcp_config,
 };
+const MCP_APPROVAL_HEADER: &str = "x-wtm-mcp-approval";
+
+fn approval_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(MCP_APPROVAL_HEADER)
+        .and_then(|value| value.to_str().ok())
+}
+
 fn is_loopback_host_header(host: &str) -> bool {
     let host = host.trim();
     if host.is_empty() {
@@ -55,9 +63,9 @@ fn is_loopback_host_header(host: &str) -> bool {
 /// - Browser cross-origin CSRF / fetch (rejects `Origin`, `Referer`, `Sec-Fetch-Site`,
 ///   and requires `application/json` on `POST`)
 ///
-/// Read/query operations and `merge_to_test_branch` remain frictionless for local MCP clients;
-/// create/delete/archive/restore/deploy and `merge_to_base_branch` (including UAT) enforce an
-/// interactive desktop confirmation dialog on the server side.
+/// Read/query operations remain frictionless for local MCP clients; every mutating endpoint
+/// (including merge_to_test, commit/push/pull/fetch/sync/switch and create/delete/archive/
+/// restore/deploy) enforces an interactive desktop confirmation on the server side.
 pub(super) async fn mcp_guard_middleware(request: Request, next: Next) -> Response {
     let headers = request.headers();
 
@@ -116,8 +124,12 @@ async fn h_mcp_create_worktree(headers: HeaderMap, Json(args): Json<Value>) -> R
         request.name,
         request.projects.len()
     );
-    if let Err(error) =
-        crate::commands::mcp::request_mcp_confirm("创建需求工作区".to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "创建需求工作区".to_string(),
+        summary,
+    )
+    .await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -126,7 +138,7 @@ async fn h_mcp_create_worktree(headers: HeaderMap, Json(args): Json<Value>) -> R
     result_json(crate::create_worktree_impl(&sid, request))
 }
 
-async fn h_mcp_create_workspace(Json(args): Json<Value>) -> Response {
+async fn h_mcp_create_workspace(headers: HeaderMap, Json(args): Json<Value>) -> Response {
     let name = args["name"].as_str().unwrap_or("").trim().to_string();
     let path = args["path"].as_str().unwrap_or("").trim().to_string();
     if name.is_empty() || path.is_empty() {
@@ -134,8 +146,12 @@ async fn h_mcp_create_workspace(Json(args): Json<Value>) -> Response {
     }
 
     let summary = format!("将创建工作区 {}（路径：{}）。", name, path);
-    if let Err(error) =
-        crate::commands::mcp::request_mcp_confirm("创建工作区".to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "创建工作区".to_string(),
+        summary,
+    )
+    .await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -143,15 +159,19 @@ async fn h_mcp_create_workspace(Json(args): Json<Value>) -> Response {
     result_ok(crate::create_workspace_internal(&name, &path))
 }
 
-async fn h_mcp_remove_workspace(Json(args): Json<Value>) -> Response {
+async fn h_mcp_remove_workspace(headers: HeaderMap, Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").trim().to_string();
     if path.is_empty() {
         return (StatusCode::BAD_REQUEST, "path is required").into_response();
     }
 
     let summary = format!("将从应用中移除工作区 {}。这不删除磁盘上的仓库。", path);
-    if let Err(error) =
-        crate::commands::mcp::request_mcp_confirm("移除工作区".to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "移除工作区".to_string(),
+        summary,
+    )
+    .await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -165,8 +185,12 @@ async fn h_mcp_deploy_to_main(headers: HeaderMap, Json(args): Json<Value>) -> Re
     }
 
     let summary = format!("将把需求工作区 {} 部署到主工作区。", worktree_name);
-    if let Err(error) =
-        crate::commands::mcp::request_mcp_confirm("部署到主工作区".to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "部署到主工作区".to_string(),
+        summary,
+    )
+    .await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -175,7 +199,7 @@ async fn h_mcp_deploy_to_main(headers: HeaderMap, Json(args): Json<Value>) -> Re
     result_json(crate::deploy_to_main_impl(&sid, worktree_name))
 }
 
-async fn h_mcp_merge_to_base_branch(Json(args): Json<Value>) -> Response {
+async fn h_mcp_merge_to_base_branch(headers: HeaderMap, Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").trim().to_string();
     let base_branch = get_param(&args, "base_branch").trim().to_string();
     if path.is_empty() || base_branch.is_empty() {
@@ -213,7 +237,12 @@ async fn h_mcp_merge_to_base_branch(Json(args): Json<Value>) -> Response {
         ),
         None => format!("将把 {} 的当前分支合并到 {}。", normalized, base_branch),
     };
-    if let Err(error) = crate::commands::mcp::request_mcp_confirm(title.to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        title.to_string(),
+        summary,
+    )
+    .await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -227,7 +256,7 @@ async fn h_mcp_merge_to_base_branch(Json(args): Json<Value>) -> Response {
     result_json(result)
 }
 
-async fn h_mcp_switch_branch(Json(args): Json<Value>) -> Response {
+async fn h_mcp_switch_branch(headers: HeaderMap, Json(args): Json<Value>) -> Response {
     let request: crate::SwitchBranchRequest = if let Some(nested) = args.get("request") {
         match serde_json::from_value(nested.clone()) {
             Ok(r) => r,
@@ -264,6 +293,19 @@ async fn h_mcp_switch_branch(Json(args): Json<Value>) -> Response {
             branch,
         }
     };
+    let summary = format!(
+        "将把 {} 切换到分支 {}。",
+        request.project_path, request.branch
+    );
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "切换分支".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let result = tokio::task::spawn_blocking(move || crate::switch_branch_internal(&request))
         .await
         .map_err(|e| format!("Task join error: {}", e))
@@ -271,18 +313,159 @@ async fn h_mcp_switch_branch(Json(args): Json<Value>) -> Response {
     result_ok(result)
 }
 
+async fn h_mcp_switch_workspace(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return (StatusCode::BAD_REQUEST, "path is required").into_response();
+    }
+    let summary = format!("将把当前工作区切换到 {}。", path);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "切换工作区".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_switch_workspace(headers, Json(args)).await
+}
+
+async fn h_mcp_commit_all(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let message = args["message"].as_str().unwrap_or("").trim().to_string();
+    let preview: String = message.chars().take(80).collect();
+    let summary = format!("将提交 {} 的全部改动：{}", path, preview);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "提交代码".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_commit_all(Json(args)).await
+}
+
+async fn h_mcp_push_to_remote(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let summary = format!("将推送 {} 的当前分支到远程。", path);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "推送代码".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_push_to_remote(Json(args)).await
+}
+
+async fn h_mcp_fetch_project_remote(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let summary = format!("将从远程获取 {} 的更新。", path);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "获取远程更新".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_fetch_project_remote(Json(args)).await
+}
+
+async fn h_mcp_pull_current_branch(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let summary = format!("将拉取 {} 的当前分支。", path);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "拉取当前分支".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_pull_current_branch(Json(args)).await
+}
+
+async fn h_mcp_sync_with_base_branch(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let base_branch = get_param(&args, "base_branch").trim().to_string();
+    let summary = format!("将把 {} 的 {} 同步到当前分支。", path, base_branch);
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "同步基线分支".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_sync_with_base_branch(Json(args)).await
+}
+
+async fn h_mcp_merge_to_test_branch(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+    let path = args["path"].as_str().unwrap_or("").trim().to_string();
+    let test_branch = get_param(&args, "test_branch").trim().to_string();
+    if path.is_empty() || test_branch.is_empty() {
+        return (StatusCode::BAD_REQUEST, "path and test_branch are required").into_response();
+    }
+    let normalized = normalize_path(&path);
+    let branch_probe_path = normalized.clone();
+    let current_branch = tokio::task::spawn_blocking(move || {
+        crate::git_ops::current_branch_for_merge(std::path::Path::new(&branch_probe_path)).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(ref branch) = current_branch {
+        if let Err(error) = crate::git_ops::validate_merge_source_branch(
+            std::path::Path::new(&normalized),
+            branch,
+            &test_branch,
+        ) {
+            return (StatusCode::BAD_REQUEST, error).into_response();
+        }
+    }
+    let summary = match current_branch {
+        Some(branch) => format!(
+            "将把 {} 的分支 {} 合并到测试分支 {}。",
+            normalized, branch, test_branch
+        ),
+        None => format!(
+            "将把 {} 的当前分支合并到测试分支 {}。",
+            normalized, test_branch
+        ),
+    };
+    if let Err(error) = crate::commands::mcp::ensure_mcp_confirmed(
+        approval_token(&headers),
+        "合并到测试分支".to_string(),
+        summary,
+    )
+    .await
+    {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    h_merge_to_test_branch(Json(args)).await
+}
+
 /// Minimal router exposed exclusively on `127.0.0.1:<mcp_port>` for `@worktree-manager/mcp`.
 ///
 /// Intentionally omits all PTY/shell, sharing/tunnel control, credential getters/setters,
 /// cloud/vault, system-exec (`open_in_*`), MCP config mutation, and WebSocket routes.
-/// Create/delete/archive/restore/deploy and `merge_to_base_branch` (UAT/base) endpoints
-/// enforce desktop confirmation on the server side; `merge_to_test_branch` does not.
+/// Read/query endpoints remain frictionless; every mutating endpoint requires a fresh
+/// desktop confirmation or a short-lived approval token obtained from one.
 pub(super) fn build_mcp_router() -> Router {
     Router::new()
         .route("/api/mcp/config", post(h_mcp_config))
         .route("/api/list_workspaces", post(h_list_workspaces))
         .route("/api/get_current_workspace", post(h_get_current_workspace))
-        .route("/api/switch_workspace", post(h_switch_workspace))
+        .route("/api/switch_workspace", post(h_mcp_switch_workspace))
         .route("/api/create_workspace", post(h_mcp_create_workspace))
         .route("/api/remove_workspace", post(h_mcp_remove_workspace))
         .route("/api/list_worktrees", post(h_list_worktrees))
@@ -303,13 +486,22 @@ pub(super) fn build_mcp_router() -> Router {
         .route("/api/get_branch_diff_stats", post(h_get_branch_diff_stats))
         .route("/api/get_changed_files", post(h_get_changed_files))
         .route("/api/get_remote_branches", post(h_get_remote_branches))
-        .route("/api/commit_all", post(h_commit_all))
-        .route("/api/push_to_remote", post(h_push_to_remote))
+        .route("/api/commit_all", post(h_mcp_commit_all))
+        .route("/api/push_to_remote", post(h_mcp_push_to_remote))
         .route("/api/switch_branch", post(h_mcp_switch_branch))
-        .route("/api/fetch_project_remote", post(h_fetch_project_remote))
-        .route("/api/pull_current_branch", post(h_pull_current_branch))
-        .route("/api/sync_with_base_branch", post(h_sync_with_base_branch))
-        .route("/api/merge_to_test_branch", post(h_merge_to_test_branch))
+        .route(
+            "/api/fetch_project_remote",
+            post(h_mcp_fetch_project_remote),
+        )
+        .route("/api/pull_current_branch", post(h_mcp_pull_current_branch))
+        .route(
+            "/api/sync_with_base_branch",
+            post(h_mcp_sync_with_base_branch),
+        )
+        .route(
+            "/api/merge_to_test_branch",
+            post(h_mcp_merge_to_test_branch),
+        )
         .route(
             "/api/merge_to_base_branch",
             post(h_mcp_merge_to_base_branch),

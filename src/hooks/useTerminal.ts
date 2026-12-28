@@ -7,6 +7,14 @@ import { readUiRestoreSnapshot, updateUiRestoreSnapshot } from '../lib/uiRestore
 import { getWebSocketManager } from '../lib/websocket';
 import { listen } from '@tauri-apps/api/event';
 import { basename } from '@/lib/utils';
+import {
+  applyTabOrder,
+  defaultDuplicateName,
+  loadTabUi,
+  nextDuplicateSuffix,
+  saveTabUi,
+  type TabUiState,
+} from '../lib/terminalTabs';
 
 export interface UseTerminalReturn {
   terminalVisible: boolean;
@@ -24,7 +32,10 @@ export interface UseTerminalReturn {
   handleCloseTerminalTab: (path: string) => void;
   handleCloseOtherTerminalTabs: (keepPath: string) => void;
   handleCloseAllTerminalTabs: () => void;
-  handleDuplicateTerminal: (path: string) => void;
+  handleDuplicateTerminal: (path: string, name?: string) => void;
+  handleRenameTerminalTab: (path: string, name: string) => void;
+  reorderTerminalTabs: (orderedPaths: string[]) => void;
+  previewDuplicateName: (path: string) => string;
   handleToggleTerminal: () => void;
   cleanupTerminalsForPath: (pathPrefix: string) => Promise<void>;
   cleanupTerminalUIForPath: (pathPrefix: string) => void;
@@ -64,7 +75,10 @@ export function useTerminal(
 
   const [shellIntegrationMap, setShellIntegrationMap] = useState<Map<string, boolean>>(new Map());
   const [cwdOverrides, setCwdOverrides] = useState<Map<string, string>>(new Map());
-
+  const [tabOrder, setTabOrder] = useState<string[]>([]);
+  const [tabLabels, setTabLabels] = useState<Record<string, string>>({});
+  const tabUiRef = useRef<TabUiState>({ order: [], labels: {} });
+  const tabUiRootRef = useRef('');
   // Remember active tab, activated terminals & visibility per workspace root, so switching back restores them
   const activeTabPerWorkspace = useRef<Map<string, string>>(new Map());
   const activatedPerWorkspace = useRef<Map<string, Set<string>>>(new Map());
@@ -179,13 +193,15 @@ export function useTerminal(
     setCwdOverrides(prev => new Map(prev).set(sessionPath, dirName));
   }, []);
 
-  const displayTabs = useMemo(() =>
-    terminalTabs.map(tab => {
+  const displayTabs = useMemo(() => {
+    const labeled = terminalTabs.map(tab => {
+      const custom = tabLabels[tab.path]?.trim();
+      if (custom) return { ...tab, name: custom };
       const cwdName = cwdOverrides.get(tab.path);
       return cwdName ? { ...tab, name: cwdName } : tab;
-    }),
-    [terminalTabs, cwdOverrides]
-  );
+    });
+    return applyTabOrder(labeled, tabOrder);
+  }, [terminalTabs, cwdOverrides, tabLabels, tabOrder]);
 
   const scheduleBroadcast = useCallback(() => {
     if (!workspacePath || !worktreeName) return;
@@ -231,6 +247,7 @@ export function useTerminal(
     const prev = prevWorkspaceRoot.current;
 
     if (prev && prev !== currentWorkspaceRoot) {
+      if (tabUiRootRef.current === prev) saveTabUi(prev, tabUiRef.current);
       const currentTab = activeTerminalTabRef.current;
       if (currentTab) {
         activeTabPerWorkspace.current.set(prev, currentTab);
@@ -239,6 +256,11 @@ export function useTerminal(
       visiblePerWorkspace.current.set(prev, terminalVisibleRef.current);
     }
     if (currentWorkspaceRoot && currentWorkspaceRoot !== prev) {
+      const loaded = loadTabUi(currentWorkspaceRoot);
+      tabUiRef.current = loaded;
+      tabUiRootRef.current = currentWorkspaceRoot;
+      setTabOrder(loaded.order);
+      setTabLabels(loaded.labels);
       const snap = readUiRestoreSnapshot();
       const snapMatches = !uiRestoreConsumedRef.current
         && !!snap
@@ -579,20 +601,53 @@ export function useTerminal(
     scheduleBroadcast();
   }, [scheduleBroadcast, windowId]);
 
-  const handleDuplicateTerminal = useCallback((path: string) => {
+  const persistTabUi = useCallback((next: TabUiState) => {
+    tabUiRef.current = next;
+    if (currentWorkspaceRoot) saveTabUi(currentWorkspaceRoot, next);
+  }, [currentWorkspaceRoot]);
+
+  const previewDuplicateName = useCallback((path: string) => {
+    const basePath = path.split('#')[0];
+    const suffix = nextDuplicateSuffix(basePath, activatedTerminalsRef.current);
+    const baseTab = terminalTabsRef.current.find(t => t.path === basePath);
+    return defaultDuplicateName(baseTab?.name ?? basename(basePath), suffix);
+  }, []);
+
+  const handleRenameTerminalTab = useCallback((path: string, name: string) => {
+    const trimmed = name.trim();
+    const next = { ...tabUiRef.current.labels };
+    if (!trimmed) delete next[path];
+    else next[path] = trimmed;
+    setTabLabels(next);
+    persistTabUi({ order: tabUiRef.current.order, labels: next });
+  }, [persistTabUi]);
+
+  const reorderTerminalTabs = useCallback((orderedPaths: string[]) => {
+    setTabOrder(orderedPaths);
+    persistTabUi({ order: orderedPaths, labels: tabUiRef.current.labels });
+  }, [persistTabUi]);
+
+  const handleDuplicateTerminal = useCallback((path: string, name?: string) => {
     bumpTerminalStateEpoch();
     const basePath = path.split('#')[0];
     const existing = activatedTerminalsRef.current;
-    let n = 2;
-    while (existing.has(`${basePath}#${n}`)) n++;
-    const duplicatePath = `${basePath}#${n}`;
+    const suffix = nextDuplicateSuffix(basePath, existing);
+    const duplicatePath = `${basePath}#${suffix}`;
+    const baseTab = terminalTabsRef.current.find(t => t.path === basePath);
+    const autoName = defaultDuplicateName(baseTab?.name ?? basename(basePath), suffix);
+    const trimmed = name?.trim();
+    if (trimmed && trimmed !== autoName) {
+      const next = { ...tabUiRef.current.labels, [duplicatePath]: trimmed };
+      setTabLabels(next);
+      persistTabUi({ order: tabUiRef.current.order, labels: next });
+    }
     const newActivated = new Set(existing).add(duplicatePath);
     setActivatedTerminals(newActivated);
     setActiveTerminalTab(duplicatePath);
     activatedTerminalsRef.current = newActivated;
     activeTerminalTabRef.current = duplicatePath;
     scheduleBroadcast();
-  }, [scheduleBroadcast]);
+  }, [scheduleBroadcast, persistTabUi]);
 
   const handleToggleTerminal = useCallback(() => {
     bumpTerminalStateEpoch();
@@ -746,6 +801,9 @@ export function useTerminal(
     handleCloseOtherTerminalTabs,
     handleCloseAllTerminalTabs,
     handleDuplicateTerminal,
+    handleRenameTerminalTab,
+    reorderTerminalTabs,
+    previewDuplicateName,
     handleToggleTerminal,
     cleanupTerminalsForPath,
     cleanupTerminalUIForPath,

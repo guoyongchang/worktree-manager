@@ -147,7 +147,7 @@ describe('GitOperations', () => {
     expect(backend.checkRemoteBranchExists).not.toHaveBeenCalled();
   });
 
-  it('auto-refresh does not call setLoading when onSilentRefresh is provided', async () => {
+  it('auto-refresh only refreshes card stats and does not reload the workspace', async () => {
     const onSilentRefresh = vi.fn().mockResolvedValue(undefined);
     render(
       <GitOperations
@@ -160,12 +160,14 @@ describe('GitOperations', () => {
         onSilentRefresh={onSilentRefresh}
       />
     );
+    const before = backend.getBranchDiffStats.mock.calls.length;
     // Advance past AUTO_REFRESH_INTERVAL_MS (60000ms)
     await act(async () => {
       vi.advanceTimersByTime(61000);
       await Promise.resolve();
     });
-    expect(onSilentRefresh).toHaveBeenCalled();
+    expect(backend.getBranchDiffStats).toHaveBeenCalledTimes(before + 1);
+    expect(onSilentRefresh).not.toHaveBeenCalled();
   });
 
   it('skips AI commit generation when commit AI is disabled', async () => {
@@ -257,6 +259,73 @@ describe('GitOperations', () => {
     expect(document.querySelector('[style*="width: 100%"]')).toBeTruthy();
     expect(onSilentRefresh).toHaveBeenCalledTimes(1);
     expect(backend.syncWithBaseBranch).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops late git-progress events after the action has finished', async () => {
+    let resolveSync: (value: string) => void = () => {};
+    backend.syncWithBaseBranch.mockImplementation(
+      () => new Promise<string>((resolve) => {
+        resolveSync = resolve;
+      }),
+    );
+    const projectPath = '/tmp/worktree/javascmapi';
+    backend.isTauri.mockReturnValue(true);
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath={projectPath}
+          projectName="javascmapi"
+          baseBranch="uat"
+          testBranch="test"
+          currentBranch="ERP-25666"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    });
+    expect(tauriEvent.listen).toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('git.syncBranch'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: projectPath,
+        target: 'feature',
+        currentBranch: 'ERP-25666',
+        step: 'checkout',
+      });
+    });
+    expect(screen.getByText('git.opCheckout')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSync('Successfully synced with uat');
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(700);
+    });
+
+    expect(screen.queryByText('git.opCheckout')).not.toBeInTheDocument();
+
+    await act(async () => {
+      tauriEvent.emitProgress({
+        path: projectPath,
+        target: 'feature',
+        currentBranch: 'ERP-25666',
+        step: 'checkout',
+      });
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(screen.queryByText('git.opCheckout')).not.toBeInTheDocument();
+    expect(screen.queryByText('git.opFetch')).not.toBeInTheDocument();
   });
 
   it('skips auto-refresh while a git action is in flight', async () => {

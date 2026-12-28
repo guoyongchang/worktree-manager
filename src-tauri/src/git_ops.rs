@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use crate::config::get_effective_ipc_timeout_seconds;
 use crate::utils::{
     canonical_repo_key, git_cancel_generation, git_command, is_git_cancelled_since,
-    mask_url_credentials, request_git_cancel, run_command_with_timeout_opts, run_git_logged,
-    truncate_log_text, GIT_CANCELLED, GIT_CANCEL_POLL,
+    mask_url_credentials, request_git_cancel, run_command_with_timeout_opts,
+    run_command_with_timeout_quiet, run_git_logged, truncate_log_text, GIT_CANCELLED,
+    GIT_CANCEL_POLL,
 };
 fn is_cancelled_error(err: &str) -> bool {
     err == GIT_CANCELLED
@@ -448,6 +449,53 @@ pub(crate) fn get_worktree_info_for_list(
     get_worktree_info_for_branches_with(path, base_branch, test_branch, false)
 }
 
+/// Count worktree changes with the git executable.
+///
+/// libgit2's `git_status_list` is significantly slower than `git status` on large
+/// repositories and slows down further when many repositories are scanned in parallel
+/// (libgit2/libgit2#4230, zed-industries/zed#12444). `--no-optional-locks` keeps this
+/// read-only call from fighting other git processes over the index lock.
+fn count_uncommitted_via_git(path: &Path, include_untracked: bool) -> Option<usize> {
+    let mut cmd = git_command();
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(path)
+        .arg("status")
+        .arg("--porcelain=v1")
+        .arg("--ignore-submodules=all")
+        .arg(if include_untracked {
+            "--untracked-files=normal"
+        } else {
+            "--untracked-files=no"
+        });
+    let output = run_command_with_timeout_quiet(
+        &mut cmd,
+        "status list",
+        Duration::from_secs(get_effective_ipc_timeout_seconds()),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+    )
+}
+
+fn count_uncommitted_changes(path: &Path, repo: &Repository, include_untracked: bool) -> usize {
+    if let Some(count) = count_uncommitted_via_git(path, include_untracked) {
+        return count;
+    }
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(include_untracked)
+        .recurse_untracked_dirs(false)
+        .exclude_submodules(true);
+    repo.statuses(Some(&mut opts)).map(|s| s.len()).unwrap_or(0)
+}
+
 fn get_worktree_info_for_branches_with(
     path: &Path,
     base_branch: &str,
@@ -475,14 +523,7 @@ fn get_worktree_info_for_branches_with(
         }
     }
 
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(include_untracked)
-        .recurse_untracked_dirs(false)
-        .exclude_submodules(true);
-
-    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-        info.uncommitted_count = statuses.len();
-    }
+    info.uncommitted_count = count_uncommitted_changes(path, &repo, include_untracked);
 
     // Check if merged to test branch
     // This is a simplified check - just see if test branch ref exists and compare
@@ -584,12 +625,8 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
     }
 
     // Get uncommitted changes
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(false);
-    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-        status.uncommitted_count = statuses.len();
-        status.has_uncommitted = status.uncommitted_count > 0;
-    }
+    status.uncommitted_count = count_uncommitted_changes(path, &repo, true);
+    status.has_uncommitted = status.uncommitted_count > 0;
 
     // Get remote URL
     if let Ok(remote) = repo.find_remote("origin") {
