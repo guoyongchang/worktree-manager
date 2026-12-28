@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::load_global_config;
 
@@ -115,49 +117,448 @@ fn unavailable_result(mirror: &MirrorSource) -> MirrorTestResult {
     }
 }
 
-/// 第一阶段：PING 测试，用小文件快速验证镜像是否可用，返回 (mirror, available, ping_ms)
-/// 校验 mirror URL 是合法的 http(s) 绝对地址且 host 非空。非法 URL（空、缺 scheme/host、
-/// 格式错误）直接判定不可用，避免与基础路径拼接后误打到某个意外解析出的主机（DNS 偶然性导致测试/行为不确定）。
-fn is_valid_mirror_url(raw: &str) -> bool {
-    match url::Url::parse(raw) {
-        Ok(u) => {
-            matches!(u.scheme(), "http" | "https")
-                && u.host_str().map(|h| !h.is_empty()).unwrap_or(false)
+const MAX_SSRF_REDIRECTS: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent<'a> {
+    Numeric(u128),
+    AlphaNumeric(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer<'a> {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseIdent<'a>>,
+}
+
+fn parse_core_component(part: &str) -> Result<u64, String> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid SemVer core component '{}'", part));
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return Err(format!(
+            "SemVer core component '{}' must not have leading zeroes",
+            part
+        ));
+    }
+    part.parse::<u64>()
+        .map_err(|_| format!("SemVer core component '{}' overflows u64", part))
+}
+
+fn is_valid_semver_ident_chars(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_prerelease_ident(part: &str) -> Result<PrereleaseIdent<'_>, String> {
+    if !is_valid_semver_ident_chars(part) {
+        return Err(format!("invalid SemVer prerelease identifier '{}'", part));
+    }
+    if part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.len() > 1 && part.starts_with('0') {
+            return Err(format!(
+                "numeric SemVer prerelease identifier '{}' must not have leading zeroes",
+                part
+            ));
         }
-        Err(_) => false,
+        let num = part
+            .parse::<u128>()
+            .map_err(|_| format!("SemVer prerelease number '{}' overflows u128", part))?;
+        Ok(PrereleaseIdent::Numeric(num))
+    } else {
+        Ok(PrereleaseIdent::AlphaNumeric(part))
     }
 }
 
-async fn ping_mirror(mirror: &MirrorSource) -> (MirrorSource, bool, u64) {
-    if !is_valid_mirror_url(&mirror.url) {
-        log::warn!(
-            "[mirror] PING {} skipped: invalid URL '{}'",
-            mirror.name,
-            mirror.url
-        );
-        return (mirror.clone(), false, 0);
+fn parse_semver(raw: &str) -> Result<ParsedSemVer<'_>, String> {
+    if raw.is_empty() {
+        return Err("empty SemVer version".to_string());
     }
 
-    let test_url = format!(
-        "{}{}?t={}",
-        mirror.url,
-        PING_TEST_BASE_URL,
-        make_timestamp()
-    );
+    let (without_build, build) = match raw.split_once('+') {
+        Some((prefix, build_part)) => (prefix, Some(build_part)),
+        None => (raw, None),
+    };
+    if let Some(build_part) = build {
+        if build_part.is_empty() || !build_part.split('.').all(is_valid_semver_ident_chars) {
+            return Err(format!("invalid SemVer build metadata '+{}'", build_part));
+        }
+    }
+
+    let (core, pre) = match without_build.split_once('-') {
+        Some((core_part, pre_part)) => (core_part, Some(pre_part)),
+        None => (without_build, None),
+    };
+
+    let mut core_parts = core.split('.');
+    let major = core_parts
+        .next()
+        .ok_or_else(|| format!("missing SemVer major in '{}'", raw))
+        .and_then(parse_core_component)?;
+    let minor = core_parts
+        .next()
+        .ok_or_else(|| format!("missing SemVer minor in '{}'", raw))
+        .and_then(parse_core_component)?;
+    let patch = core_parts
+        .next()
+        .ok_or_else(|| format!("missing SemVer patch in '{}'", raw))
+        .and_then(parse_core_component)?;
+    if core_parts.next().is_some() {
+        return Err(format!("too many SemVer core components in '{}'", raw));
+    }
+
+    let prerelease = match pre {
+        Some(pre_part) => {
+            if pre_part.is_empty() {
+                return Err(format!("empty SemVer prerelease in '{}'", raw));
+            }
+            pre_part
+                .split('.')
+                .map(parse_prerelease_ident)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => Vec::new(),
+    };
+
+    Ok(ParsedSemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+impl Ord for PrereleaseIdent<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ParsedSemVer<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
+    }
+}
+
+impl PartialOrd for ParsedSemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strict SemVer 2.0.0 comparison (`candidate > current`).
+/// Rejects malformed, empty, or non-SemVer 2.0.0 version strings.
+pub fn is_newer_semver(candidate: &str, current: &str) -> Result<bool, String> {
+    let candidate_parsed = parse_semver(candidate)?;
+    let current_parsed = parse_semver(current)?;
+    Ok(candidate_parsed > current_parsed)
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || o[0] == 0
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] >= 240
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0b1111_1110) == 18)
+}
+
+fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped);
+    }
+    let seg = v6.segments();
+    // IPv4-compatible IPv6 (::a.b.c.d)
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+        let compat = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return is_forbidden_ipv4(compat);
+    }
+    // 6to4 (2002::/16) embedding an IPv4 address in segments 1..=2
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        if is_forbidden_ipv4(embedded) {
+            return true;
+        }
+    }
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if (seg[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]) || (seg[0..3] == [0x0064, 0xff9b, 0x0001]) {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        if is_forbidden_ipv4(embedded) {
+            return true;
+        }
+    }
+
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+}
+
+pub fn is_forbidden_hostname(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized == "local"
+        || normalized.ends_with(".local")
+        || normalized == "internal"
+        || normalized.ends_with(".internal")
+        || normalized == "localdomain"
+        || normalized.ends_with(".localdomain")
+    {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return is_forbidden_ip(ip);
+    }
+    false
+}
+
+/// Validate that `raw` is a public `https://` URL without embedded credentials or SSRF-forbidden hosts/IPs.
+pub fn validate_https_public_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Invalid URL '{}': {}", trimmed, e))?;
+
+    if parsed.scheme() != "https" {
+        return Err(format!("URL '{}' must use https:// scheme", trimmed));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "URL '{}' must not contain embedded credentials",
+            trimmed
+        ));
+    }
+
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_forbidden_ip(IpAddr::V4(v4)) {
+                return Err(format!(
+                    "URL '{}' targets forbidden IPv4 address {}",
+                    trimmed, v4
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_forbidden_ip(IpAddr::V6(v6)) {
+                return Err(format!(
+                    "URL '{}' targets forbidden IPv6 address {}",
+                    trimmed, v6
+                ));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if is_forbidden_hostname(domain) {
+                return Err(format!(
+                    "URL '{}' targets forbidden hostname '{}'",
+                    trimmed, domain
+                ));
+            }
+        }
+        None => {
+            return Err(format!("URL '{}' is missing a valid host", trimmed));
+        }
+    }
+
+    if parsed.port_or_known_default().is_none() {
+        return Err(format!("URL '{}' is missing a valid port", trimmed));
+    }
+
+    Ok(parsed)
+}
+
+/// Validate a mirror prefix URL: must be a public `https://` URL with no credentials, query, or fragment.
+pub fn validate_mirror_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = validate_https_public_url(raw)?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "Mirror URL '{}' must not contain query or fragment components",
+            raw.trim()
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Safely join a validated mirror base URL with a validated `https://` target URL.
+pub fn build_proxied_url(mirror_base: &str, target_url: &str) -> Result<String, String> {
+    let mut base = validate_mirror_url(mirror_base)?;
+    let target = validate_https_public_url(target_url)?;
+    if !base.path().ends_with('/') {
+        let new_path = format!("{}/", base.path());
+        base.set_path(&new_path);
+    }
+    let combined = format!("{}{}", base, target);
+    validate_https_public_url(&combined)?;
+    Ok(combined)
+}
+
+pub fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("DNS resolution returned no addresses".to_string());
+    }
+    for addr in addrs {
+        if is_forbidden_ip(addr.ip()) {
+            return Err(format!(
+                "Resolved address {} is in a forbidden non-public IP range",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn resolve_and_pin_ssrf_safe_url(
+    raw: &str,
+) -> Result<(url::Url, String, Vec<SocketAddr>), String> {
+    let parsed = validate_https_public_url(raw)?;
+    let host_owned = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing port".to_string())?;
+
+    let addrs = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
+        Some(url::Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
+        Some(url::Host::Domain(domain)) => {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| format!("Failed to resolve host '{}': {}", domain, e))?
+                .collect();
+            validate_resolved_addrs(&resolved)?;
+            resolved
+        }
+        None => return Err("URL missing host".to_string()),
+    };
+
+    Ok((parsed, host_owned, addrs))
+}
+
+/// Perform an HTTPS GET with pre-connection SSRF checks, DNS pinning via `resolve_to_addrs`,
+/// and strict per-hop redirect re-validation.
+pub async fn ssrf_safe_get(raw_url: &str, timeout: Duration) -> Result<reqwest::Response, String> {
+    let mut current_url = raw_url.trim().to_string();
+
+    for redirect_hop in 0..=MAX_SSRF_REDIRECTS {
+        let (parsed_url, host, pinned_addrs) = resolve_and_pin_ssrf_safe_url(&current_url).await?;
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if matches!(parsed_url.host(), Some(url::Host::Domain(_))) {
+            builder = builder.resolve_to_addrs(&host, &pinned_addrs);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", e))?;
+
+        let resp = client
+            .get(parsed_url.as_str())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if resp.status().is_redirection() {
+            if redirect_hop == MAX_SSRF_REDIRECTS {
+                return Err(format!(
+                    "Too many redirects (exceeded {})",
+                    MAX_SSRF_REDIRECTS
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+            let next_url = parsed_url
+                .join(location)
+                .map_err(|e| format!("Invalid redirect target '{}': {}", location, e))?;
+            current_url = next_url.to_string();
+            continue;
+        }
+
+        return Ok(resp);
+    }
+
+    Err("Too many redirects".to_string())
+}
+
+async fn ping_mirror(mirror: &MirrorSource) -> (MirrorSource, bool, u64) {
+    let test_url = match build_proxied_url(&mirror.url, PING_TEST_BASE_URL) {
+        Ok(base) => format!("{}?t={}", base, make_timestamp()),
+        Err(e) => {
+            log::warn!(
+                "[mirror] PING {} skipped: invalid/unsafe URL '{}': {}",
+                mirror.name,
+                mirror.url,
+                e
+            );
+            return (mirror.clone(), false, 0);
+        }
+    };
 
     log::info!("[mirror] PING {}: {}", mirror.name, test_url);
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(PING_TIMEOUT_SECS))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return (mirror.clone(), false, 0),
-    };
-
     let start = Instant::now();
 
-    match client.get(&test_url).send().await {
+    match ssrf_safe_get(&test_url, Duration::from_secs(PING_TIMEOUT_SECS)).await {
         Ok(r) if r.status().is_success() => match r.bytes().await {
             Ok(body) if body.len() > PING_MIN_VALID_BYTES => {
                 let ping_ms = start.elapsed().as_millis() as u64;
@@ -194,46 +595,33 @@ async fn ping_mirror(mirror: &MirrorSource) -> (MirrorSource, bool, u64) {
 
 /// 第二阶段：对存活源进行限时下载测速
 async fn speed_test_mirror(mirror: &MirrorSource) -> MirrorTestResult {
-    if !is_valid_mirror_url(&mirror.url) {
-        log::warn!(
-            "[mirror] Speed test {} skipped: invalid URL '{}'",
-            mirror.name,
-            mirror.url
-        );
-        return unavailable_result(mirror);
-    }
-
-    let test_url = format!(
-        "{}{}?t={}",
-        mirror.url,
-        SPEED_TEST_BASE_URL,
-        make_timestamp()
-    );
+    let test_url = match build_proxied_url(&mirror.url, SPEED_TEST_BASE_URL) {
+        Ok(base) => format!("{}?t={}", base, make_timestamp()),
+        Err(e) => {
+            log::warn!(
+                "[mirror] Speed test {} skipped: invalid/unsafe URL '{}': {}",
+                mirror.name,
+                mirror.url,
+                e
+            );
+            return unavailable_result(mirror);
+        }
+    };
 
     log::info!("[mirror] Speed testing {}: {}", mirror.name, test_url);
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(SPEED_TEST_DURATION_SECS + 2))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("[mirror] Failed to build client for {}: {}", mirror.name, e);
-            return unavailable_result(mirror);
-        }
-    };
-
-    let resp = match client.get(&test_url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            log::warn!("[mirror] {} returned HTTP {}", mirror.name, r.status());
-            return unavailable_result(mirror);
-        }
-        Err(e) => {
-            log::warn!("[mirror] {} connection failed: {}", mirror.name, e);
-            return unavailable_result(mirror);
-        }
-    };
+    let resp =
+        match ssrf_safe_get(&test_url, Duration::from_secs(SPEED_TEST_DURATION_SECS + 2)).await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                log::warn!("[mirror] {} returned HTTP {}", mirror.name, r.status());
+                return unavailable_result(mirror);
+            }
+            Err(e) => {
+                log::warn!("[mirror] {} connection failed: {}", mirror.name, e);
+                return unavailable_result(mirror);
+            }
+        };
 
     use futures_util::StreamExt;
     let start = Instant::now();
@@ -1171,5 +1559,184 @@ mod coverage_completion_tests {
         assert_eq!(cached[0].url, base_url);
         assert_eq!(cached[0].bytes_downloaded, SPEED_TEST_MIN_VALID_BYTES + 5);
         assert!(cached[0].available);
+    }
+
+    #[test]
+    fn is_newer_semver_enforces_strict_semver_and_rejects_downgrades() {
+        // Newer versions
+        assert_eq!(is_newer_semver("0.1.3", "0.1.2"), Ok(true));
+        assert_eq!(is_newer_semver("0.2.0", "0.1.99"), Ok(true));
+        assert_eq!(is_newer_semver("1.0.0", "0.99.99"), Ok(true));
+        assert_eq!(is_newer_semver("0.20261228.31513", "0.1.2"), Ok(true));
+        // Pre-release precedence per SemVer 2.0.0 §11
+        assert_eq!(is_newer_semver("1.0.0", "1.0.0-alpha"), Ok(true));
+        assert_eq!(is_newer_semver("1.0.0-alpha.1", "1.0.0-alpha"), Ok(true));
+        assert_eq!(
+            is_newer_semver("1.0.0-alpha.beta", "1.0.0-alpha.1"),
+            Ok(true)
+        );
+        assert_eq!(is_newer_semver("1.0.0-beta", "1.0.0-alpha.beta"), Ok(true));
+        assert_eq!(is_newer_semver("1.0.0-alpha", "1.0.0-1"), Ok(true));
+
+        // Equal or downgrade -> false
+        assert_eq!(is_newer_semver("0.1.2", "0.1.2"), Ok(false));
+        assert_eq!(is_newer_semver("0.1.1", "0.1.2"), Ok(false));
+        assert_eq!(is_newer_semver("0.0.9", "0.1.0"), Ok(false));
+        assert_eq!(is_newer_semver("1.0.0-alpha", "1.0.0"), Ok(false));
+        assert_eq!(is_newer_semver("1.0.0-1", "1.0.0-alpha"), Ok(false));
+        // Build metadata does not affect precedence
+        assert_eq!(is_newer_semver("1.0.0+build.2", "1.0.0+build.1"), Ok(false));
+
+        // Malformed / non-strict SemVer -> Err
+        for invalid in [
+            "",
+            "v1.0.0",
+            "1.0",
+            "1",
+            "1.0.0.1",
+            "01.0.0",
+            "1.02.0",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-01",
+            "1.0.0-alpha..1",
+            "1.0.0+bad_char",
+        ] {
+            assert!(
+                is_newer_semver(invalid, "0.1.2").is_err(),
+                "expected invalid candidate '{}' to error",
+                invalid
+            );
+            assert!(
+                is_newer_semver("1.0.0", invalid).is_err(),
+                "expected invalid current '{}' to error",
+                invalid
+            );
+        }
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_non_https_credentials_localhost_and_non_public_ips() {
+        let blocked = [
+            "http://gh-proxy.org/",
+            "ftp://gh-proxy.org/",
+            "https://user:pass@gh-proxy.org/",
+            "https://user@gh-proxy.org/",
+            "https://localhost/",
+            "https://localhost:8443/",
+            "https://sub.localhost/",
+            "https://printer.local/",
+            "https://metadata.google.internal/",
+            "https://127.0.0.1/",
+            "https://127.0.1.1/",
+            "https://0.0.0.0/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://172.31.255.254/",
+            "https://192.168.1.1/",
+            "https://169.254.169.254/",
+            "https://100.64.0.1/",
+            "https://100.127.255.254/",
+            "https://224.0.0.1/",
+            "https://255.255.255.255/",
+            "https://[::1]/",
+            "https://[::]/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[fd12:3456::1]/",
+            "https://[ff02::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[::ffff:100.64.0.1]/",
+            "https://[::ffff:192.168.1.1]/",
+            "https://[2002:7f00:0001::1]/",
+            "https://[64:ff9b::10.0.0.1]/",
+        ];
+        for url in blocked {
+            assert!(
+                validate_https_public_url(url).is_err(),
+                "expected '{}' to be rejected by SSRF guard",
+                url
+            );
+            assert!(
+                validate_mirror_url(url).is_err(),
+                "expected mirror '{}' to be rejected by SSRF guard",
+                url
+            );
+        }
+
+        // Valid public HTTPS mirror & download URLs
+        assert!(validate_mirror_url("https://gh-proxy.org/").is_ok());
+        assert!(validate_mirror_url("https://1.1.1.1/").is_ok());
+        assert!(validate_https_public_url(
+            "https://github.com/org/repo/releases/download/v1.0.0/app.tar.gz?token=abc"
+        )
+        .is_ok());
+
+        // Mirror base URLs cannot carry query/fragment tricks
+        assert!(validate_mirror_url("https://gh-proxy.org/?url=").is_err());
+        assert!(validate_mirror_url("https://gh-proxy.org/#frag").is_err());
+    }
+
+    #[test]
+    fn build_proxied_url_normalizes_trailing_slash_and_rejects_unsafe_targets() {
+        assert_eq!(
+            build_proxied_url("https://gh-proxy.org", "https://github.com/a/b").unwrap(),
+            "https://gh-proxy.org/https://github.com/a/b"
+        );
+        assert!(build_proxied_url("https://gh-proxy.org/", "http://github.com/a/b").is_err());
+        assert!(
+            build_proxied_url("https://gh-proxy.org/", "https://169.254.169.254/latest").is_err()
+        );
+    }
+
+    #[test]
+    fn validate_resolved_addrs_rejects_empty_and_mixed_private_ips() {
+        assert!(validate_resolved_addrs(&[]).is_err());
+        assert!(validate_resolved_addrs(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
+        ])
+        .is_err());
+        assert!(validate_resolved_addrs(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+            SocketAddr::new(
+                IpAddr::V6("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()),
+                443
+            ),
+        ])
+        .is_err());
+        assert!(validate_resolved_addrs(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+        ])
+        .is_ok());
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn ssrf_matrix_marks_http_and_ssrf_mirrors_unavailable_without_network() {
+        for url in [
+            "http://gh-proxy.org/",
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://evil.internal/",
+            "https://printer.local/",
+            "https://user:pass@gh-proxy.org/",
+        ] {
+            let mirror = MirrorSource {
+                name: "blocked".to_string(),
+                url: url.to_string(),
+                builtin: false,
+            };
+            let (_, available, ping_ms) = ping_mirror(&mirror).await;
+            let speed = speed_test_mirror(&mirror).await;
+            assert!(!available, "{url} should fail ping");
+            assert_eq!(ping_ms, 0);
+            assert!(!speed.available, "{url} should fail speed test");
+        }
     }
 }

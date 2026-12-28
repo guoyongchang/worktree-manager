@@ -54,6 +54,285 @@ struct ResolvedTunnelConfig {
 /// Default WebSocket path when discovery is unavailable.
 const DEFAULT_TUNNEL_WS_PATH: &str = "/tunnel/connect";
 
+const TRUSTED_TUNNEL_DOMAINS: &[&str] = &["kirov-opensource.com"];
+
+fn is_forbidden_tunnel_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.starts_with('[')
+        || normalized.parse::<std::net::IpAddr>().is_ok()
+    {
+        return true;
+    }
+    crate::mirror::is_forbidden_hostname(&normalized)
+}
+
+fn extract_base_domain(host: &str) -> Option<String> {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if is_forbidden_tunnel_host(&normalized) {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let second_level_tlds = ["co", "com", "net", "org", "gov", "edu", "ac"];
+    if labels.len() >= 3
+        && labels[labels.len() - 1].len() == 2
+        && second_level_tlds.contains(&labels[labels.len() - 2])
+    {
+        return Some(labels[labels.len() - 3..].join("."));
+    }
+    Some(labels[labels.len() - 2..].join("."))
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{}", domain))
+}
+
+pub(crate) fn is_trusted_tunnel_host(host: &str, configured_server_url: Option<&str>) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if is_forbidden_tunnel_host(&normalized) {
+        return false;
+    }
+
+    if TRUSTED_TUNNEL_DOMAINS
+        .iter()
+        .any(|d| host_matches_domain(&normalized, d))
+    {
+        return true;
+    }
+
+    if let Some(server_url) = configured_server_url {
+        if let Ok(parsed) = url::Url::parse(server_url.trim()) {
+            if let Some(url::Host::Domain(server_host)) = parsed.host() {
+                let server_host = server_host.trim_end_matches('.').to_ascii_lowercase();
+                if !is_forbidden_tunnel_host(&server_host) {
+                    if host_matches_domain(&normalized, &server_host) {
+                        return true;
+                    }
+                    if let Some(base) = extract_base_domain(&server_host) {
+                        if host_matches_domain(&normalized, &base) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+pub(crate) fn validate_tunnel_subdomain(subdomain: &str) -> Result<(), String> {
+    if subdomain.is_empty() || subdomain.len() > 63 {
+        return Err("Invalid tunnel subdomain length".to_string());
+    }
+    if subdomain.starts_with('-')
+        || subdomain.ends_with('-')
+        || !subdomain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!("Invalid tunnel subdomain '{}'", subdomain));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_peer_tunnel_ws_url(
+    raw_url: &str,
+    configured_server_url: Option<&str>,
+) -> Result<url::Url, String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid peer tunnel_ws_url '{}': {}", trimmed, e))?;
+
+    if parsed.scheme() != "wss" {
+        return Err(format!(
+            "Untrusted peer tunnel_ws_url '{}': must use wss://",
+            trimmed
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Untrusted peer tunnel_ws_url '{}': embedded credentials forbidden",
+            trimmed
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(format!(
+            "Untrusted peer tunnel_ws_url '{}': fragment forbidden",
+            trimmed
+        ));
+    }
+
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            if !is_trusted_tunnel_host(host, configured_server_url) {
+                return Err(format!(
+                    "Untrusted peer tunnel_ws_url host '{}': not in allowlist",
+                    host
+                ));
+            }
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+            return Err(format!(
+                "Untrusted peer tunnel_ws_url '{}': IP literals are forbidden",
+                trimmed
+            ));
+        }
+        None => {
+            return Err(format!(
+                "Invalid peer tunnel_ws_url '{}': missing host",
+                trimmed
+            ));
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn validate_tunnel_ws_path(ws_path: &str) -> Result<String, String> {
+    let trimmed = ws_path.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid tunnel_ws_path '{}'", ws_path));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_tunnel_domain_template(
+    template: &str,
+    subdomain: &str,
+    configured_server_url: Option<&str>,
+) -> Result<String, String> {
+    validate_tunnel_subdomain(subdomain)?;
+    let trimmed = template.trim();
+    if !trimmed.contains("{subdomain}") {
+        return Err("tunnel_domain_template must contain {subdomain}".to_string());
+    }
+    if trimmed.starts_with("//")
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "Invalid tunnel_domain_template '{}': disallowed characters",
+            trimmed
+        ));
+    }
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_pos];
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(format!(
+                "Invalid tunnel_domain_template '{}': must use https://",
+                trimmed
+            ));
+        }
+    } else if trimmed.contains(':') && !trimmed.contains('{') {
+        return Err(format!(
+            "Invalid tunnel_domain_template '{}': unexpected scheme/port syntax",
+            trimmed
+        ));
+    }
+
+    let replaced = trimmed.replace("{subdomain}", subdomain);
+    if replaced.contains('{') || replaced.contains('}') {
+        return Err(format!(
+            "Invalid tunnel_domain_template '{}': unresolved placeholder",
+            trimmed
+        ));
+    }
+    let with_scheme = if replaced.starts_with("https://") {
+        replaced
+    } else {
+        format!("https://{}", replaced)
+    };
+    let mut normalized = with_scheme;
+    if !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+
+    validate_tunnel_public_url_internal(&normalized, configured_server_url, subdomain)?;
+    Ok(normalized)
+}
+
+fn validate_tunnel_public_url_internal(
+    public_url: &str,
+    configured_server_url: Option<&str>,
+    subdomain: &str,
+) -> Result<(), String> {
+    validate_tunnel_subdomain(subdomain)?;
+    let parsed = url::Url::parse(public_url.trim())
+        .map_err(|e| format!("Invalid tunnel public URL '{}': {}", public_url, e))?;
+
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Tunnel public URL '{}' must use https://",
+            public_url
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Tunnel public URL '{}' must not contain userinfo",
+            public_url
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "Tunnel public URL '{}' must not contain query or fragment",
+            public_url
+        ));
+    }
+
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            if !is_trusted_tunnel_host(host, configured_server_url) {
+                return Err(format!(
+                    "Tunnel public URL host '{}' is not in trusted domain allowlist",
+                    host
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Tunnel public URL '{}' must have a trusted domain hostname",
+                public_url
+            ));
+        }
+    }
+
+    let expected_sub_path = format!("/t/{}/", subdomain);
+    let expected_sub_path_no_slash = format!("/t/{}", subdomain);
+    let path = parsed.path();
+    if path != "/" && path != expected_sub_path && path != expected_sub_path_no_slash {
+        return Err(format!(
+            "Tunnel public URL '{}' contains unexpected path '{}'",
+            public_url, path
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_tunnel_public_url(
+    public_url: &str,
+    configured_server_url: &str,
+    subdomain: &str,
+) -> Result<(), String> {
+    validate_tunnel_public_url_internal(public_url, Some(configured_server_url), subdomain)
+}
+
 /// Fetch tunnel configuration from the server's discovery endpoint.
 /// Returns `None` on any failure (network, parse, non-2xx).
 async fn discover_tunnel_config(server_url: &str) -> Option<TunnelDiscoveryResponse> {
@@ -61,6 +340,7 @@ async fn discover_tunnel_config(server_url: &str) -> Option<TunnelDiscoveryRespo
     log::info!("[wms-tunnel] Fetching discovery config from {}", url);
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .ok()?;
@@ -98,10 +378,13 @@ fn resolve_tunnel_config(
     token: Option<&str>,
     subdomain: &str,
     discovery: Option<&TunnelDiscoveryResponse>,
-) -> ResolvedTunnelConfig {
-    let ws_path = discovery
-        .and_then(|d| d.tunnel_ws_path.as_deref())
-        .unwrap_or(DEFAULT_TUNNEL_WS_PATH);
+) -> Result<ResolvedTunnelConfig, String> {
+    validate_tunnel_subdomain(subdomain)?;
+
+    let ws_path = match discovery.and_then(|d| d.tunnel_ws_path.as_deref()) {
+        Some(path) => validate_tunnel_ws_path(path)?,
+        None => DEFAULT_TUNNEL_WS_PATH.to_string(),
+    };
 
     // Build WebSocket base URL (https -> wss, http -> ws)
     let ws_base = if server_url.starts_with("https://") {
@@ -135,16 +418,7 @@ fn resolve_tunnel_config(
     // Build public URL from discovery template or hardcoded fallback
     let public_url =
         if let Some(template) = discovery.and_then(|d| d.tunnel_domain_template.as_deref()) {
-            let mut url = template.replace("{subdomain}", subdomain);
-            // Ensure trailing slash
-            if !url.ends_with('/') {
-                url.push('/');
-            }
-            // Ensure protocol prefix
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                url = format!("https://{}", url);
-            }
-            url
+            validate_tunnel_domain_template(template, subdomain, Some(server_url))?
         } else {
             // Hardcoded default: {protocol}://{host}/t/{subdomain}/
             let host = server_url
@@ -159,19 +433,23 @@ fn resolve_tunnel_config(
             format!("{}://{}/t/{}/", protocol, host, subdomain)
         };
 
-    ResolvedTunnelConfig { ws_url, public_url }
+    Ok(ResolvedTunnelConfig { ws_url, public_url })
 }
 
-fn peer_tunnel_ws_url(peer: &TunnelPeerCandidate, token: Option<&str>, subdomain: &str) -> String {
-    let separator = if peer.tunnel_ws_url.contains('?') {
-        '&'
-    } else {
-        '?'
-    };
-    match token {
+fn peer_tunnel_ws_url(
+    peer: &TunnelPeerCandidate,
+    token: Option<&str>,
+    subdomain: &str,
+    configured_server_url: Option<&str>,
+) -> Result<String, String> {
+    validate_tunnel_subdomain(subdomain)?;
+    let validated = validate_peer_tunnel_ws_url(&peer.tunnel_ws_url, configured_server_url)?;
+    let base = validated.as_str();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    Ok(match token {
         Some(token) => format!(
             "{}{}token={}&subdomain={}&peer_id={}",
-            peer.tunnel_ws_url,
+            base,
             separator,
             urlencoding::encode(token),
             urlencoding::encode(subdomain),
@@ -179,12 +457,12 @@ fn peer_tunnel_ws_url(peer: &TunnelPeerCandidate, token: Option<&str>, subdomain
         ),
         None => format!(
             "{}{}subdomain={}&peer_id={}",
-            peer.tunnel_ws_url,
+            base,
             separator,
             urlencoding::encode(subdomain),
             urlencoding::encode(&peer.id),
         ),
-    }
+    })
 }
 
 async fn fetch_tunnel_peers(
@@ -198,6 +476,7 @@ async fn fetch_tunnel_peers(
         urlencoding::encode(subdomain)
     );
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5))
         .build()
     {
@@ -256,11 +535,15 @@ enum ServerMessage {
         uri: String,
         headers: Vec<(String, String)>,
         body: Option<String>,
+        #[serde(default)]
+        client_ip: Option<String>,
     },
     WsOpen {
         stream_id: String,
         path: String,
         headers: Vec<(String, String)>,
+        #[serde(default)]
+        client_ip: Option<String>,
     },
     WsFrame {
         stream_id: String,
@@ -335,20 +618,104 @@ fn is_safe_forward_target(target: &str) -> bool {
     target.starts_with('/') && !target.starts_with("//")
 }
 
-/// Redact the `token=<...>` query value in a WebSocket URL before logging, so the
-/// long-lived tunnel credential is never written to disk via the log files.
+/// Redact sensitive query parameter values (`token=`, `session_id=`, `route_token=`)
+/// before writing URLs to log files.
 fn redact_ws_url(url: &str) -> String {
-    match url.find("token=") {
-        Some(start) => {
-            let value_start = start + "token=".len();
-            let value_end = url[value_start..]
-                .find('&')
-                .map(|i| value_start + i)
-                .unwrap_or(url.len());
-            format!("{}token=***{}", &url[..start], &url[value_end..])
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let redacted_query: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((key, _val)) = pair.split_once('=') {
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "token" | "session_id" | "route_token" | "route_session_id"
+                ) {
+                    return format!("{}=***", key);
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    format!("{}?{}", base, redacted_query.join("&"))
+}
+
+fn is_forwarded_ip_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-forwarded-for")
+        || name.eq_ignore_ascii_case("x-real-ip")
+        || name.eq_ignore_ascii_case("forwarded")
+}
+
+fn trusted_forwarded_ip(client_ip: Option<&str>) -> Option<String> {
+    client_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+fn build_proxied_http_headers(
+    headers: &[(String, String)],
+    client_ip: Option<&str>,
+) -> reqwest::header::HeaderMap {
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        if is_hop_by_hop(name)
+            || name.eq_ignore_ascii_case(TUNNEL_MARKER_HEADER)
+            || is_forwarded_ip_header(name)
+        {
+            continue;
         }
-        None => url.to_string(),
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            header_map.append(hn, hv);
+        }
     }
+    if let Some(ip) = trusted_forwarded_ip(client_ip) {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&ip) {
+            header_map.insert(
+                reqwest::header::HeaderName::from_static("x-forwarded-for"),
+                hv,
+            );
+        }
+    }
+    header_map.insert(
+        reqwest::header::HeaderName::from_static(TUNNEL_MARKER_HEADER),
+        reqwest::header::HeaderValue::from_static("1"),
+    );
+    header_map
+}
+
+fn build_proxied_ws_headers(
+    headers: &[(String, String)],
+    client_ip: Option<&str>,
+) -> tokio_tungstenite::tungstenite::http::HeaderMap {
+    use tokio_tungstenite::tungstenite::http::header::{HeaderMap, HeaderName, HeaderValue};
+
+    let mut header_map = HeaderMap::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("origin") {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                header_map.insert(hn, hv);
+            }
+        }
+    }
+    if let Some(ip) = trusted_forwarded_ip(client_ip) {
+        if let Ok(hv) = HeaderValue::from_str(&ip) {
+            header_map.insert(HeaderName::from_static("x-forwarded-for"), hv);
+        }
+    }
+    header_map.insert(
+        HeaderName::from_static(TUNNEL_MARKER_HEADER),
+        HeaderValue::from_static("1"),
+    );
+    header_map
 }
 
 /// Map an HTTP method string to a `reqwest::Method`, returning `None` for anything
@@ -367,6 +734,7 @@ fn parse_http_method(method: &str) -> Option<reqwest::Method> {
 }
 
 /// Proxy an HTTP request to the local server and return the response as a ClientMessage.
+#[allow(clippy::too_many_arguments)]
 async fn proxy_http(
     client: &reqwest::Client,
     local_port: u16,
@@ -375,13 +743,14 @@ async fn proxy_http(
     uri: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
+    client_ip: Option<String>,
 ) -> ClientMessage {
     // SECURITY: reject targets that could rewrite the authority of the localhost base.
     if !is_safe_forward_target(&uri) {
         log::warn!(
             "[wms-tunnel] Rejected proxy request with unsafe uri (request_id={}): {}",
             request_id,
-            uri
+            redact_ws_path(&uri)
         );
         return ClientMessage::HttpResponse {
             request_id,
@@ -395,7 +764,7 @@ async fn proxy_http(
     log::debug!(
         "[wms-tunnel] Proxying HTTP request: {} {} (request_id={})",
         method,
-        uri,
+        redact_ws_path(&uri),
         request_id
     );
 
@@ -413,19 +782,8 @@ async fn proxy_http(
         };
     };
 
-    let mut builder = client.request(req_method, &url);
-
-    // SECURITY: mark this request as tunnel-originated so the local server's
-    // localhost_only_middleware blocks host-only operations even though the request
-    // arrives from a loopback address. Client-supplied copies of this header are
-    // dropped and replaced below.
-    for (name, value) in &headers {
-        if is_hop_by_hop(name) || name.eq_ignore_ascii_case(TUNNEL_MARKER_HEADER) {
-            continue;
-        }
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    builder = builder.header(TUNNEL_MARKER_HEADER, "1");
+    let proxied_headers = build_proxied_http_headers(&headers, client_ip.as_deref());
+    let mut builder = client.request(req_method, &url).headers(proxied_headers);
 
     if let Some(b) = body {
         match BASE64.decode(&b) {
@@ -501,11 +859,13 @@ fn redact_ws_path(path: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_open(
     local_port: u16,
     stream_id: String,
     path: String,
     headers: Vec<(String, String)>,
+    client_ip: Option<String>,
     send_tx: mpsc::UnboundedSender<ClientMessage>,
     ws_streams: Arc<tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
     session_cancel_rx: tokio::sync::watch::Receiver<bool>,
@@ -547,28 +907,13 @@ async fn handle_ws_open(
                 return;
             }
         };
-    // Forward Origin and real-IP headers (if provided by the tunnel server) and always stamp
-    // TUNNEL_MARKER_HEADER so h_ws_upgrade enforces remote Origin policy & real-IP attribution.
-    for (name, value) in &headers {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "origin" | "x-forwarded-for" | "x-real-ip" | "forwarded"
-        ) {
-            if let (Ok(hn), Ok(hv)) = (
-                tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
-                    name.as_bytes(),
-                ),
-                tokio_tungstenite::tungstenite::http::header::HeaderValue::from_str(value),
-            ) {
-                ws_request.headers_mut().insert(hn, hv);
-            }
-        }
+    // Strip incoming X-Forwarded-For / X-Real-IP / Forwarded headers, preserve Origin,
+    // overwrite X-Forwarded-For from trusted server-provided client_ip (if valid), and
+    // always stamp TUNNEL_MARKER_HEADER.
+    let safe_ws_headers = build_proxied_ws_headers(&headers, client_ip.as_deref());
+    for (name, value) in safe_ws_headers.iter() {
+        ws_request.headers_mut().insert(name.clone(), value.clone());
     }
-    ws_request.headers_mut().insert(
-        tokio_tungstenite::tungstenite::http::header::HeaderName::from_static(TUNNEL_MARKER_HEADER),
-        tokio_tungstenite::tungstenite::http::header::HeaderValue::from_static("1"),
-    );
 
     match tokio_tungstenite::connect_async(ws_request).await {
         Ok((ws_stream, _)) => {
@@ -804,14 +1149,28 @@ async fn run_tunnel_session(
                                 uri,
                                 headers,
                                 body,
+                                client_ip,
                             } => {
-                                log::debug!("[wms-tunnel] Received HttpRequest: {} {} (id={})", method, uri, request_id);
+                                log::debug!(
+                                    "[wms-tunnel] Received HttpRequest: {} {} (id={})",
+                                    method,
+                                    redact_ws_path(&uri),
+                                    request_id
+                                );
                                 let client = http_client.clone();
                                 let tx = send_tx.clone();
                                 tokio::spawn(async move {
-                                    let resp =
-                                        proxy_http(&client, local_port, request_id, method, uri, headers, body)
-                                            .await;
+                                    let resp = proxy_http(
+                                        &client,
+                                        local_port,
+                                        request_id,
+                                        method,
+                                        uri,
+                                        headers,
+                                        body,
+                                        client_ip,
+                                    )
+                                    .await;
                                     let _ = tx.send(resp);
                                 });
                             }
@@ -819,13 +1178,19 @@ async fn run_tunnel_session(
                                 stream_id,
                                 path,
                                 headers,
+                                client_ip,
                             } => {
-                                log::debug!("[wms-tunnel] Received WsOpen: stream_id={}, path={}", stream_id, path);
+                                log::debug!(
+                                    "[wms-tunnel] Received WsOpen: stream_id={}, path={}",
+                                    stream_id,
+                                    redact_ws_path(&path)
+                                );
                                 let tx = send_tx.clone();
                                 let streams = ws_streams.clone();
                                 let cancel = session_cancel_rx.clone();
                                 let handle = tokio::spawn(handle_ws_open(
-                                    local_port, stream_id, path, headers, tx, streams, cancel,
+                                    local_port, stream_id, path, headers, client_ip, tx, streams,
+                                    cancel,
                                 ));
                                 if let Ok(mut handles) = bridge_handles.lock() {
                                     // Drop handles of bridges that already finished to bound growth.
@@ -940,13 +1305,14 @@ impl PeerReconnectPolicy {
 
 async fn run_tunnel_to_peer(
     local_port: u16,
+    server_url: String,
     peer: TunnelPeerCandidate,
     token: Option<String>,
     subdomain: String,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     connected_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let ws_url = peer_tunnel_ws_url(&peer, token.as_deref(), &subdomain);
+    let ws_url = peer_tunnel_ws_url(&peer, token.as_deref(), &subdomain, Some(&server_url))?;
     log::info!(
         "[wms-tunnel] Starting peer tunnel: id={}, region={}, weight={}, public_base_url={}, public_ws_url={}",
         peer.id,
@@ -1031,12 +1397,19 @@ pub async fn run_tunnel(
     const MAX_BACKOFF_SECS: u64 = 30;
     // Fetch tunnel config from discovery endpoint (falls back to hardcoded defaults)
     let discovery = discover_tunnel_config(&server_url).await;
-    let resolved = resolve_tunnel_config(
+    let resolved = match resolve_tunnel_config(
         &server_url,
         token.as_deref(),
         &subdomain,
         discovery.as_ref(),
-    );
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log::error!("[wms-tunnel] Invalid tunnel config: {}", e);
+            let _ = url_tx.send(Err(e));
+            return;
+        }
+    };
     let ws_url = resolved.ws_url;
     let public_url = resolved.public_url;
 
@@ -1242,13 +1615,19 @@ pub async fn run_tunnel_pool(
         peers.sort_by(|a, b| a.weight.cmp(&b.weight).then_with(|| a.id.cmp(&b.id)));
 
         for peer in peers.into_iter().take(max_peer_connections - 1) {
+            if let Err(e) = validate_peer_tunnel_ws_url(&peer.tunnel_ws_url, Some(&server_url)) {
+                log::warn!("[wms-tunnel] Skipping untrusted peer id={}: {}", peer.id, e);
+                continue;
+            }
             let peer_flag = Arc::new(AtomicBool::new(false));
             let peer_shutdown = shutdown_rx.clone();
             let peer_token = tunnel_token.clone();
             let peer_subdomain = subdomain.clone();
+            let peer_server_url = server_url.clone();
             peer_handles.push(tokio::spawn(async move {
                 if let Err(e) = run_tunnel_to_peer(
                     local_port,
+                    peer_server_url,
                     peer,
                     peer_token,
                     peer_subdomain,
@@ -1330,7 +1709,8 @@ mod tests {
     #[test]
     fn resolve_tunnel_config_uses_hardcoded_fallback_without_discovery() {
         let resolved =
-            resolve_tunnel_config("https://wms.example.com", Some("tok en"), "sub", None);
+            resolve_tunnel_config("https://wms.example.com", Some("tok en"), "sub", None)
+                .expect("valid fallback config");
         assert_eq!(
             resolved.ws_url,
             "wss://wms.example.com/tunnel/connect?token=tok%20en&subdomain=sub"
@@ -1340,7 +1720,8 @@ mod tests {
 
     #[test]
     fn resolve_tunnel_config_without_token_omits_token_param() {
-        let resolved = resolve_tunnel_config("http://localhost:9000", None, "s", None);
+        let resolved = resolve_tunnel_config("http://localhost:9000", None, "s", None)
+            .expect("valid dev fallback config");
         assert_eq!(
             resolved.ws_url,
             "ws://localhost:9000/tunnel/connect?subdomain=s"
@@ -1363,7 +1744,8 @@ mod tests {
             Some("t"),
             "abc",
             Some(&discovery),
-        );
+        )
+        .expect("valid discovery template");
         assert_eq!(
             resolved.ws_url,
             "wss://wms.example.com/custom/ws?token=t&subdomain=abc"
@@ -1389,20 +1771,184 @@ mod tests {
     }
 
     #[test]
-    fn peer_candidate_builds_ws_url_with_peer_id() {
+    fn peer_candidate_builds_ws_url_with_peer_id_for_trusted_domain() {
         let peer = TunnelPeerCandidate {
             id: "eu-1".to_string(),
-            tunnel_ws_url: "wss://167.235.103.66:8443/tunnel/connect".to_string(),
-            public_base_url: "https://167.235.103.66:8443".to_string(),
-            public_ws_url: "wss://167.235.103.66:8443".to_string(),
+            tunnel_ws_url: "wss://eu-1.tunnel.kirov-opensource.com:8443/tunnel/connect".to_string(),
+            public_base_url: "https://eu-1.tunnel.kirov-opensource.com:8443".to_string(),
+            public_ws_url: "wss://eu-1.tunnel.kirov-opensource.com:8443".to_string(),
             region: "eu".to_string(),
             weight: 10,
         };
-        let url = peer_tunnel_ws_url(&peer, Some("tok en"), "bliss-kind-drift");
+        let url = peer_tunnel_ws_url(
+            &peer,
+            Some("tok en"),
+            "bliss-kind-drift",
+            Some("https://wms.kirov-opensource.com"),
+        )
+        .expect("trusted peer url");
         assert_eq!(
             url,
-            "wss://167.235.103.66:8443/tunnel/connect?token=tok%20en&subdomain=bliss-kind-drift&peer_id=eu-1"
+            "wss://eu-1.tunnel.kirov-opensource.com:8443/tunnel/connect?token=tok%20en&subdomain=bliss-kind-drift&peer_id=eu-1"
         );
+    }
+
+    #[test]
+    fn validate_peer_tunnel_ws_url_rejects_untrusted_ip_non_wss_and_credentials() {
+        let server = Some("https://wms.example.com");
+        // Trusted domains pass
+        assert!(
+            validate_peer_tunnel_ws_url("wss://kirov-opensource.com/tunnel/connect", server)
+                .is_ok()
+        );
+        assert!(validate_peer_tunnel_ws_url(
+            "wss://eu-1.tunnel.kirov-opensource.com:8443/tunnel/connect",
+            server
+        )
+        .is_ok());
+        assert!(validate_peer_tunnel_ws_url(
+            "wss://eu-1.tunnel.example.com/tunnel/connect",
+            server
+        )
+        .is_ok());
+
+        // Untrusted / IP / non-wss / credentials / local hosts fail
+        for bad in [
+            "ws://eu-1.tunnel.kirov-opensource.com/tunnel/connect",
+            "https://eu-1.tunnel.kirov-opensource.com/tunnel/connect",
+            "wss://user:pass@eu-1.tunnel.kirov-opensource.com/tunnel/connect",
+            "wss://167.235.103.66:8443/tunnel/connect",
+            "wss://127.0.0.1:8443/tunnel/connect",
+            "wss://[::1]:8443/tunnel/connect",
+            "wss://localhost:8443/tunnel/connect",
+            "wss://peer.local/tunnel/connect",
+            "wss://peer.internal/tunnel/connect",
+            "wss://evil.com/tunnel/connect",
+            "wss://kirov-opensource.com.evil.com/tunnel/connect",
+        ] {
+            assert!(
+                validate_peer_tunnel_ws_url(bad, server).is_err(),
+                "expected peer url '{}' to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tunnel_domain_template_enforces_allowlist_and_blocks_injection() {
+        let server = Some("https://wms.kirov-opensource.com");
+        assert_eq!(
+            validate_tunnel_domain_template(
+                "https://{subdomain}.tunnel.kirov-opensource.com",
+                "bliss-drift",
+                server
+            )
+            .unwrap(),
+            "https://bliss-drift.tunnel.kirov-opensource.com/"
+        );
+        assert_eq!(
+            validate_tunnel_domain_template(
+                "https://tunnel.kirov-opensource.com/t/{subdomain}/",
+                "bliss-drift",
+                server
+            )
+            .unwrap(),
+            "https://tunnel.kirov-opensource.com/t/bliss-drift/"
+        );
+
+        for bad_template in [
+            "https://tunnel.kirov-opensource.com/", // missing {subdomain}
+            "http://{subdomain}.tunnel.kirov-opensource.com/", // non-https
+            "https://user@{subdomain}.tunnel.kirov-opensource.com/", // userinfo
+            "https://{subdomain}.tunnel.kirov-opensource.com/?x=1", // query
+            "https://{subdomain}.tunnel.kirov-opensource.com/#frag", // fragment
+            "https://{subdomain}.tunnel.kirov-opensource.com/evil/path", // injected path
+            "https://{subdomain}.evil.com/",        // untrusted domain
+            "https://{subdomain}.kirov-opensource.com.evil.com/", // suffix attack
+            "https://{subdomain}.localhost/",       // local host
+        ] {
+            assert!(
+                validate_tunnel_domain_template(bad_template, "bliss-drift", server).is_err(),
+                "expected template '{}' to be rejected",
+                bad_template
+            );
+        }
+
+        // Subdomain injection blocked
+        for bad_sub in ["a/b", "a@evil.com", "a?x=1", "../etc", "-bad", ""] {
+            assert!(
+                validate_tunnel_domain_template(
+                    "https://{subdomain}.tunnel.kirov-opensource.com/",
+                    bad_sub,
+                    server
+                )
+                .is_err(),
+                "expected subdomain '{}' to be rejected",
+                bad_sub
+            );
+        }
+    }
+
+    #[test]
+    fn build_proxied_headers_strips_spoofed_ip_headers_and_overwrites_xff() {
+        let incoming = vec![
+            (
+                "x-forwarded-for".to_string(),
+                "1.1.1.1, 2.2.2.2".to_string(),
+            ),
+            ("X-Forwarded-For".to_string(), "3.3.3.3".to_string()),
+            ("x-real-ip".to_string(), "4.4.4.4".to_string()),
+            ("forwarded".to_string(), "for=5.5.5.5".to_string()),
+            ("x-wms-tunnel".to_string(), "0".to_string()),
+            ("connection".to_string(), "keep-alive".to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+            (
+                "origin".to_string(),
+                "https://app.kirov-opensource.com".to_string(),
+            ),
+        ];
+
+        // With trusted client_ip: incoming XFF/XRI/Forwarded stripped, single XFF inserted
+        let http_headers = build_proxied_http_headers(&incoming, Some("203.0.113.55"));
+        let xff_vals: Vec<&str> = http_headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(xff_vals, vec!["203.0.113.55"]);
+        assert!(http_headers.get("x-real-ip").is_none());
+        assert!(http_headers.get("forwarded").is_none());
+        assert!(http_headers.get("connection").is_none());
+        assert_eq!(http_headers.get(TUNNEL_MARKER_HEADER).unwrap(), "1");
+        assert_eq!(http_headers.get("accept").unwrap(), "application/json");
+
+        // Without trusted client_ip: spoofed XFF/XRI/Forwarded stripped completely
+        let stripped = build_proxied_http_headers(&incoming, None);
+        assert!(stripped.get("x-forwarded-for").is_none());
+        assert!(stripped.get("x-real-ip").is_none());
+        assert!(stripped.get("forwarded").is_none());
+        assert_eq!(stripped.get(TUNNEL_MARKER_HEADER).unwrap(), "1");
+
+        // WS headers: strips spoofed XFF/XRI/Forwarded, overwrites XFF from client_ip, preserves origin
+        let ws_headers = build_proxied_ws_headers(&incoming, Some("198.51.100.9"));
+        assert_eq!(ws_headers.get("x-forwarded-for").unwrap(), "198.51.100.9");
+        assert!(ws_headers.get("x-real-ip").is_none());
+        assert!(ws_headers.get("forwarded").is_none());
+        assert_eq!(
+            ws_headers.get("origin").unwrap(),
+            "https://app.kirov-opensource.com"
+        );
+        assert_eq!(ws_headers.get(TUNNEL_MARKER_HEADER).unwrap(), "1");
+    }
+
+    #[test]
+    fn redact_ws_url_and_path_mask_session_id_and_tokens() {
+        assert_eq!(
+            redact_ws_url("wss://h.example/ws?session_id=SID123&subdomain=abc&route_token=RT"),
+            "wss://h.example/ws?session_id=***&subdomain=abc&route_token=***"
+        );
+        assert_eq!(redact_ws_path("/ws?session_id=SECRET_SID"), "/ws?***");
+        assert_eq!(redact_ws_path("/ws"), "/ws");
     }
 
     #[test]

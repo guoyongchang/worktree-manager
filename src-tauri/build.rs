@@ -1,6 +1,6 @@
 // Windows app manifest: tauri-build 默认 manifest（Common-Controls 6.0）
-// 基础上增加 requireAdministrator，使应用始终以管理员权限运行，
-// 避免 git/worktree 文件操作出现权限不足。
+// 使用 asInvoker 以标准用户权限运行，遵循最小权限原则，
+// 避免不必要的 UAC 提权和 UIPI 拖拽/进程交互限制。
 const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
     <dependentAssembly>
@@ -17,7 +17,7 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

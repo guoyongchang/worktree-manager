@@ -1,8 +1,11 @@
 use ngrok::config::ForwarderBuilder; // trait import: provides listen_and_forward()
 use ngrok::forwarder::Forwarder;
+use ngrok::prelude::TunnelCloser;
 use ngrok::tunnel::{EndpointInfo, HttpTunnel}; // EndpointInfo trait import: provides url()
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use once_cell::sync::Lazy;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::config::{get_window_workspace_path, load_global_config, save_global_config_internal};
 use crate::http_server;
@@ -13,6 +16,25 @@ use crate::state::{
 };
 use crate::tls;
 use crate::types::{ConnectedClient, ShareStateInfo};
+
+/// Serializes ngrok tunnel startup so concurrent calls cannot open duplicate public tunnels.
+static NGROK_STARTING: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+
+/// Monotonic share session epoch incremented on every start_sharing/stop_sharing transition,
+/// allowing async tunnel starters to detect stop+restart races even on the same port.
+static SHARE_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+static NGROK_SHUTDOWN_TX: Lazy<Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
+    Lazy::new(|| Mutex::new(None));
+
+fn share_session_still_valid(expected_port: u16, expected_epoch: u64) -> bool {
+    let Ok(state) = SHARE_STATE.lock() else {
+        return false;
+    };
+    state.active
+        && state.port == expected_port
+        && SHARE_SESSION_EPOCH.load(Ordering::SeqCst) == expected_epoch
+}
 // ==================== 分享功能命令 ====================
 
 #[tauri::command]
@@ -177,6 +199,7 @@ pub async fn start_sharing_internal(
         let mut state = SHARE_STATE
             .lock()
             .map_err(|_| "Internal state error".to_string())?;
+        SHARE_SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
         state.active = true;
         state.workspace_path = Some(workspace_path.clone());
         state.port = port;
@@ -211,9 +234,65 @@ pub(crate) async fn start_sharing(
     start_sharing_internal(workspace_path, port, password).await
 }
 
-pub async fn start_ngrok_tunnel_internal() -> Result<String, String> {
+trait NgrokForwarderControl: Send + 'static {
+    fn url(&self) -> String;
+    fn wait_and_cleanup(
+        self: Box<Self>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+    fn close_now(self: Box<Self>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+struct LiveNgrokForwarder {
+    session: ngrok::Session,
+    forwarder: Forwarder<HttpTunnel>,
+}
+
+impl NgrokForwarderControl for LiveNgrokForwarder {
+    fn url(&self) -> String {
+        self.forwarder.url().to_string()
+    }
+
+    fn wait_and_cleanup(
+        mut self: Box<Self>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            tokio::select! {
+                _ = self.forwarder.join() => {
+                    log::info!("[ngrok] Forwarder join() returned, tunnel closed");
+                }
+                _ = shutdown_rx.changed() => {
+                    log::info!("[ngrok] Shutdown signaled, closing forwarder and session");
+                    let _ = self.forwarder.close().await;
+                    self.forwarder.join().abort();
+                    let _ = self.session.close().await;
+                }
+            }
+        })
+    }
+
+    fn close_now(mut self: Box<Self>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let _ = self.forwarder.close().await;
+            self.forwarder.join().abort();
+            let _ = self.session.close().await;
+        })
+    }
+}
+
+async fn start_ngrok_with_connector<F, Fut>(
+    timeout: std::time::Duration,
+    connector: F,
+) -> Result<String, String>
+where
+    F: FnOnce(u16, u64) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Box<dyn NgrokForwarderControl>, String>> + Send + 'static,
+{
+    let _ngrok_guard = NGROK_STARTING.lock().await;
     log::info!("[ngrok] Starting ngrok tunnel");
-    let port = {
+
+    let (port, start_epoch) = {
         let state = SHARE_STATE
             .lock()
             .map_err(|_| "Internal state error".to_string())?;
@@ -221,29 +300,123 @@ pub async fn start_ngrok_tunnel_internal() -> Result<String, String> {
             log::warn!("[ngrok] Rejected: LAN sharing not active");
             return Err("请先开启分享".to_string());
         }
-        if state.ngrok_url.is_some() {
+        if state.ngrok_url.is_some() || state.ngrok_task.is_some() {
             log::warn!("[ngrok] Rejected: ngrok tunnel already running");
             return Err("ngrok 隧道已在运行".to_string());
         }
-        state.port
+        (state.port, SHARE_SESSION_EPOCH.load(Ordering::SeqCst))
     };
 
+    let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let (ngrok_shutdown_tx, ngrok_shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let ngrok_handle = TOKIO_RT.spawn(async move {
+        let result = connector(port, start_epoch).await;
+        match result {
+            Ok(forwarder) => {
+                if !share_session_still_valid(port, start_epoch) {
+                    log::warn!("[ngrok] Sharing stopped or port changed while connecting; closing forwarder");
+                    forwarder.close_now().await;
+                    let _ = url_tx.send(Err("分享已停止或端口已变更，ngrok 隧道启动已取消".to_string()));
+                    return;
+                }
+                let url = forwarder.url();
+                let _ = url_tx.send(Ok(url));
+                forwarder.wait_and_cleanup(ngrok_shutdown_rx).await;
+            }
+            Err(e) => {
+                log::error!("[ngrok] Tunnel creation failed: {}", e);
+                let _ = url_tx.send(Err(e));
+            }
+        }
+    });
+
+    match tokio::time::timeout(timeout, url_rx).await {
+        Ok(Ok(Ok(ngrok_url))) => {
+            let mut handle_slot = Some(ngrok_handle);
+            let aborted = {
+                let mut state = SHARE_STATE
+                    .lock()
+                    .map_err(|_| "Internal state error".to_string())?;
+                if !state.active
+                    || state.port != port
+                    || SHARE_SESSION_EPOCH.load(Ordering::SeqCst) != start_epoch
+                    || state.ngrok_url.is_some()
+                {
+                    true
+                } else {
+                    state.ngrok_url = Some(ngrok_url.clone());
+                    state.ngrok_task = handle_slot.take();
+                    false
+                }
+            };
+            if aborted {
+                log::warn!("[ngrok] Sharing state changed before commit; aborting new tunnel");
+                let _ = ngrok_shutdown_tx.send(true);
+                if let Some(handle) = handle_slot {
+                    let abort_handle = handle.abort_handle();
+                    if tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+                        .await
+                        .is_err()
+                    {
+                        abort_handle.abort();
+                    }
+                }
+                return Err("分享已停止或端口已变更，ngrok 隧道启动已取消".to_string());
+            }
+            if let Ok(mut tx_slot) = NGROK_SHUTDOWN_TX.lock() {
+                *tx_slot = Some(ngrok_shutdown_tx);
+            }
+            log::info!("[ngrok] Tunnel started successfully: {}", ngrok_url);
+            Ok(ngrok_url)
+        }
+        Ok(Ok(Err(e))) => {
+            log::error!("[ngrok] Tunnel startup error: {}", e);
+            let _ = ngrok_shutdown_tx.send(true);
+            ngrok_handle.abort();
+            Err(e)
+        }
+        Ok(Err(_)) => {
+            log::error!("[ngrok] Tunnel task ended before reporting a URL");
+            let _ = ngrok_shutdown_tx.send(true);
+            ngrok_handle.abort();
+            Err("ngrok 隧道启动失败".to_string())
+        }
+        Err(_) => {
+            log::error!("[ngrok] Tunnel startup timed out after 30s");
+            let _ = ngrok_shutdown_tx.send(true);
+            ngrok_handle.abort();
+            Err("ngrok 隧道启动超时".to_string())
+        }
+    }
+}
+
+pub async fn start_ngrok_tunnel_internal() -> Result<String, String> {
     let config = load_global_config();
     let ngrok_token = config
         .ngrok_token
+        .filter(|t| !t.is_empty())
         .ok_or("未配置 ngrok token，请先在设置中配置".to_string())?;
-    log::info!("[ngrok] Token configured, forwarding to port {}", port);
 
-    let (url_tx, url_rx) = std::sync::mpsc::channel::<Result<String, String>>();
-
-    let ngrok_handle = TOKIO_RT.spawn(async move {
-        let result = async {
+    start_ngrok_with_connector(
+        std::time::Duration::from_secs(30),
+        move |port, start_epoch| async move {
+            log::info!("[ngrok] Token configured, forwarding to port {}", port);
             log::info!("[ngrok] Connecting to ngrok service...");
-            let session = ngrok::Session::builder()
+            let mut session = ngrok::Session::builder()
                 .authtoken(ngrok_token)
                 .connect()
                 .await
                 .map_err(|e| format!("ngrok 连接失败: {}", e))?;
+
+            if !share_session_still_valid(port, start_epoch) {
+                log::warn!(
+                    "[ngrok] Sharing stopped or port changed after session connect; closing session"
+                );
+                let _ = session.close().await;
+                return Err("分享已停止或端口已变更，ngrok 隧道启动已取消".to_string());
+            }
+
             log::info!(
                 "[ngrok] Session established, creating HTTP tunnel to localhost:{}",
                 port
@@ -260,46 +433,11 @@ pub async fn start_ngrok_tunnel_internal() -> Result<String, String> {
 
             let ngrok_url = forwarder.url().to_string();
             log::info!("[ngrok] Tunnel created, URL: {}", ngrok_url);
-            Ok::<(String, Forwarder<HttpTunnel>), String>((ngrok_url, forwarder))
-        }
-        .await;
-
-        match result {
-            Ok((url, mut forwarder)) => {
-                let _ = url_tx.send(Ok(url));
-                // join() keeps the forwarder actively forwarding traffic
-                let _ = forwarder.join().await;
-                log::info!("[ngrok] Forwarder join() returned, tunnel closed");
-            }
-            Err(e) => {
-                log::error!("[ngrok] Tunnel creation failed: {}", e);
-                let _ = url_tx.send(Err(e));
-            }
-        }
-    });
-
-    // Wait for the ngrok URL (with timeout)
-    match url_rx.recv_timeout(std::time::Duration::from_secs(30)) {
-        Ok(Ok(ngrok_url)) => {
-            let mut state = SHARE_STATE
-                .lock()
-                .map_err(|_| "Internal state error".to_string())?;
-            state.ngrok_url = Some(ngrok_url.clone());
-            state.ngrok_task = Some(ngrok_handle);
-            log::info!("[ngrok] Tunnel started successfully: {}", ngrok_url);
-            Ok(ngrok_url)
-        }
-        Ok(Err(e)) => {
-            log::error!("[ngrok] Tunnel startup error: {}", e);
-            ngrok_handle.abort();
-            Err(e)
-        }
-        Err(_) => {
-            log::error!("[ngrok] Tunnel startup timed out after 30s");
-            ngrok_handle.abort();
-            Err("ngrok 隧道启动超时".to_string())
-        }
-    }
+            Ok(Box::new(LiveNgrokForwarder { session, forwarder })
+                as Box<dyn NgrokForwarderControl>)
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -310,12 +448,15 @@ pub(crate) async fn start_ngrok_tunnel() -> Result<String, String> {
 #[tauri::command]
 pub(crate) async fn stop_ngrok_tunnel() -> Result<(), String> {
     log::info!("[ngrok] Stopping ngrok tunnel");
+    if let Ok(mut tx_slot) = NGROK_SHUTDOWN_TX.lock() {
+        if let Some(tx) = tx_slot.take() {
+            let _ = tx.send(true);
+        }
+    }
     let mut state = SHARE_STATE
         .lock()
         .map_err(|_| "Internal state error".to_string())?;
     if let Some(handle) = state.ngrok_task.take() {
-        // abort() is intentional: the ngrok crate's Forwarder does not expose a graceful
-        // shutdown API. Aborting the task triggers its Drop impl, which handles cleanup.
         handle.abort();
         log::info!("[ngrok] Tunnel task aborted");
     } else {
@@ -330,6 +471,12 @@ pub(crate) async fn stop_ngrok_tunnel() -> Result<(), String> {
 pub fn stop_sharing_internal() -> Result<(), String> {
     log::info!("[sharing] Stopping LAN sharing");
 
+    if let Ok(mut tx_slot) = NGROK_SHUTDOWN_TX.lock() {
+        if let Some(tx) = tx_slot.take() {
+            let _ = tx.send(true);
+        }
+    }
+
     // Single lock scope: check active, stop ngrok + WMS tunnel, extract shutdown channels,
     // and reset state
     let (shutdown_tx, wms_shutdown_tx, wms_task) = {
@@ -340,6 +487,7 @@ pub fn stop_sharing_internal() -> Result<(), String> {
             log::warn!("[sharing] Stop rejected: not currently sharing");
             return Err("Not currently sharing".to_string());
         }
+        SHARE_SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
 
         // Stop ngrok tunnel if active
         // NOTE: abort() is intentional here -- the ngrok crate's Forwarder does not expose
@@ -599,6 +747,7 @@ pub async fn auto_register_tunnel_internal() -> Result<RegistrationMode, String>
     );
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP 客户端创建失败: {}", e))?;
@@ -748,11 +897,82 @@ impl Drop for WmsStartingGuard {
 /// Requires LAN sharing to already be active (active=true, password set).
 /// If tunnel_token/subdomain not configured, auto-registers first.
 pub async fn start_wms_tunnel_internal() -> Result<String, String> {
+    start_wms_with_runner(
+        std::time::Duration::from_secs(30),
+        || Box::pin(auto_register_tunnel_internal()),
+        |port,
+         server_url,
+         access_token,
+         token,
+         subdomain,
+         url_tx,
+         wms_shutdown_rx,
+         connected_flag,
+         reconnect_state,
+         manual_reconnect_rx| {
+            Box::pin(crate::wms_tunnel::run_tunnel_pool(
+                port,
+                server_url,
+                access_token,
+                token,
+                subdomain,
+                url_tx,
+                wms_shutdown_rx,
+                connected_flag,
+                reconnect_state,
+                manual_reconnect_rx,
+            ))
+        },
+    )
+    .await
+}
+
+type WmsRegisterFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<RegistrationMode, String>> + Send>>;
+type WmsRunnerFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+async fn shutdown_and_abort_wms(
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    let _ = shutdown_tx.send(true);
+    let abort_handle = handle.abort_handle();
+    if tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+        .await
+        .is_err()
+    {
+        abort_handle.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_wms_with_runner<RegFn, RunFn>(
+    timeout: std::time::Duration,
+    register_fn: RegFn,
+    runner_fn: RunFn,
+) -> Result<String, String>
+where
+    RegFn: FnOnce() -> WmsRegisterFuture,
+    RunFn: FnOnce(
+            u16,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            tokio::sync::oneshot::Sender<Result<String, String>>,
+            tokio::sync::watch::Receiver<bool>,
+            Arc<AtomicBool>,
+            Arc<std::sync::Mutex<crate::wms_tunnel::WmsTunnelReconnectState>>,
+            tokio::sync::mpsc::UnboundedReceiver<()>,
+        ) -> WmsRunnerFuture
+        + Send
+        + 'static,
+{
     log::info!("[wms-tunnel] Starting WMS tunnel");
 
     // Check preconditions and atomically claim the "starting" slot in one lock scope, so
     // two concurrent starts can't both pass the check and spawn duplicate tunnels.
-    let port = {
+    let (port, start_epoch) = {
         let mut state = SHARE_STATE
             .lock()
             .map_err(|_| "Internal state error".to_string())?;
@@ -768,7 +988,7 @@ pub async fn start_wms_tunnel_internal() -> Result<String, String> {
             );
         }
         state.wms_starting = true;
-        state.port
+        (state.port, SHARE_SESSION_EPOCH.load(Ordering::SeqCst))
     };
     // From here on, any early return clears wms_starting via the guard's Drop.
     let _starting_guard = WmsStartingGuard;
@@ -797,13 +1017,12 @@ pub async fn start_wms_tunnel_internal() -> Result<String, String> {
             log::info!(
                 "[wms-tunnel] Registering device (missing or non-authenticated credentials)..."
             );
-            let mode = auto_register_tunnel_internal().await?;
-            // The login gate above guaranteed access_token.is_some(). If registration
-            // nonetheless fell back to anonymous, the access_token AND refresh_token both
-            // failed -- treat this as an expired session rather than silently exposing an
-            // anonymous (device:xxx) public tunnel while the UI still shows "logged in".
-            // Clear the anonymous credentials that auto_register just persisted so they
-            // can't be reused on the next start.
+            let mode = register_fn().await?;
+            // Re-check SHARE_STATE after .await: sharing may have stopped or changed port.
+            if !share_session_still_valid(port, start_epoch) {
+                log::warn!("[wms-tunnel] Sharing stopped or port changed during registration");
+                return Err("分享已停止或端口已变更，WMS 隧道启动已取消".to_string());
+            }
             if mode == RegistrationMode::Anonymous {
                 log::warn!(
                     "[wms-tunnel] Rejected: registration downgraded to anonymous despite login"
@@ -826,6 +1045,7 @@ pub async fn start_wms_tunnel_internal() -> Result<String, String> {
         .subdomain
         .clone()
         .ok_or("注册后未获得 subdomain".to_string())?;
+    crate::wms_tunnel::validate_tunnel_subdomain(&subdomain)?;
     let access_token = config.cloud.access_token.clone().filter(|t| !t.is_empty());
     let token = config.cloud.tunnel_token.clone().filter(|t| !t.is_empty());
 
@@ -848,9 +1068,12 @@ pub async fn start_wms_tunnel_internal() -> Result<String, String> {
     let reconnect_state_clone = reconnect_state.clone();
     let (manual_reconnect_tx, manual_reconnect_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
+    let server_url_for_check = server_url.clone();
+    let subdomain_for_check = subdomain.clone();
+
     log::info!("[wms-tunnel] Spawning tunnel task");
     let wms_handle = crate::state::TOKIO_RT.spawn(async move {
-        crate::wms_tunnel::run_tunnel_pool(
+        runner_fn(
             port,
             server_url,
             access_token,
@@ -866,34 +1089,69 @@ pub async fn start_wms_tunnel_internal() -> Result<String, String> {
     });
 
     log::info!("[wms-tunnel] Waiting for tunnel URL (timeout: 30s)");
-    match tokio::time::timeout(std::time::Duration::from_secs(30), url_rx).await {
+    match tokio::time::timeout(timeout, url_rx).await {
         Ok(Ok(Ok(wms_url))) => {
-            let mut state = SHARE_STATE
-                .lock()
-                .map_err(|_| "Internal state error".to_string())?;
-            state.wms_url = Some(wms_url.clone());
-            state.wms_task = Some(wms_handle);
-            state.wms_shutdown_tx = Some(wms_shutdown_tx);
-            state.wms_connected = Some(connected_flag);
-            state.wms_reconnect_state = Some(reconnect_state);
-            state.wms_manual_reconnect_tx = Some(manual_reconnect_tx);
+            if let Err(e) = crate::wms_tunnel::validate_tunnel_public_url(
+                &wms_url,
+                &server_url_for_check,
+                &subdomain_for_check,
+            ) {
+                log::error!(
+                    "[wms-tunnel] Rejected untrusted tunnel URL '{}': {}",
+                    wms_url,
+                    e
+                );
+                shutdown_and_abort_wms(wms_shutdown_tx, wms_handle).await;
+                return Err(e);
+            }
+            let mut handle_slot = Some(wms_handle);
+            let mut shutdown_slot = Some(wms_shutdown_tx);
+            let aborted = {
+                let mut state = SHARE_STATE
+                    .lock()
+                    .map_err(|_| "Internal state error".to_string())?;
+                if !state.active
+                    || state.port != port
+                    || SHARE_SESSION_EPOCH.load(Ordering::SeqCst) != start_epoch
+                    || state.wms_url.is_some()
+                {
+                    true
+                } else {
+                    state.wms_url = Some(wms_url.clone());
+                    state.wms_task = handle_slot.take();
+                    state.wms_shutdown_tx = shutdown_slot.take();
+                    state.wms_connected = Some(connected_flag);
+                    state.wms_reconnect_state = Some(reconnect_state);
+                    state.wms_manual_reconnect_tx = Some(manual_reconnect_tx);
+                    false
+                }
+            };
+            if aborted {
+                log::warn!(
+                    "[wms-tunnel] Sharing stopped or port changed while connecting; aborting tunnel"
+                );
+                if let (Some(tx), Some(handle)) = (shutdown_slot, handle_slot) {
+                    shutdown_and_abort_wms(tx, handle).await;
+                }
+                return Err("分享已停止或端口已变更，WMS 隧道启动已取消".to_string());
+            }
             log::info!("[wms-tunnel] Tunnel started successfully: {}", wms_url);
             Ok(wms_url)
         }
         Ok(Ok(Err(e))) => {
             log::error!("[wms-tunnel] Tunnel startup error: {}", e);
-            wms_handle.abort();
+            shutdown_and_abort_wms(wms_shutdown_tx, wms_handle).await;
             Err(e)
         }
         Ok(Err(_recv)) => {
             // Sender dropped without sending (task ended early); treat as failure.
             log::error!("[wms-tunnel] Tunnel task ended before reporting a URL");
-            wms_handle.abort();
+            shutdown_and_abort_wms(wms_shutdown_tx, wms_handle).await;
             Err("WMS 隧道启动失败".to_string())
         }
         Err(_elapsed) => {
             log::error!("[wms-tunnel] Tunnel startup timed out after 30s");
-            wms_handle.abort();
+            shutdown_and_abort_wms(wms_shutdown_tx, wms_handle).await;
             Err("WMS 隧道启动超时".to_string())
         }
     }
@@ -1722,6 +1980,296 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty());
+    }
+
+    struct FakeNgrokForwarder {
+        url: String,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl NgrokForwarderControl for FakeNgrokForwarder {
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        fn wait_and_cleanup(
+            self: Box<Self>,
+            mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                let _ = shutdown_rx.changed().await;
+                self.closed.store(true, Ordering::SeqCst);
+            })
+        }
+
+        fn close_now(self: Box<Self>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                self.closed.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct WmsCloudConfigGuard {
+        previous: Option<crate::GlobalConfig>,
+    }
+
+    impl WmsCloudConfigGuard {
+        fn with_logged_in_tunnel(server_url: &str, subdomain: &str) -> Self {
+            let mut config = crate::GlobalConfig::default();
+            config.cloud.server_url = Some(server_url.to_string());
+            config.cloud.access_token = Some("access-token".to_string());
+            config.cloud.tunnel_token = Some("tunnel-token".to_string());
+            config.cloud.subdomain = Some(subdomain.to_string());
+            config.cloud.tunnel_registered_as = Some("authenticated".to_string());
+            let mut cache = GLOBAL_CONFIG_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::mem::replace(&mut *cache, Some(config));
+            Self { previous }
+        }
+    }
+
+    impl Drop for WmsCloudConfigGuard {
+        fn drop(&mut self) {
+            let mut cache = GLOBAL_CONFIG_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cache = self.previous.take();
+        }
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn start_ngrok_serializes_concurrent_attempts_and_prevents_duplicates() {
+        let _serial = lock_test_mutex();
+        let _state = ShareStateGuard::active("/tmp/workspace".to_string(), 51240);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let calls1 = calls.clone();
+        let entered1 = entered.clone();
+        let release1 = release.clone();
+        let first = tokio::spawn(async move {
+            start_ngrok_with_connector(std::time::Duration::from_secs(5), move |_, _| {
+                let calls = calls1.clone();
+                let entered = entered1.clone();
+                let release = release1.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(Box::new(FakeNgrokForwarder {
+                        url: "https://first.ngrok.test".to_string(),
+                        closed: Arc::new(AtomicBool::new(false)),
+                    }) as Box<dyn NgrokForwarderControl>)
+                }
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let calls2 = calls.clone();
+        let second = tokio::spawn(async move {
+            start_ngrok_with_connector(std::time::Duration::from_secs(5), move |_, _| {
+                let calls = calls2.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(FakeNgrokForwarder {
+                        url: "https://second.ngrok.test".to_string(),
+                        closed: Arc::new(AtomicBool::new(false)),
+                    }) as Box<dyn NgrokForwarderControl>)
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // Second call must still be blocked waiting on NGROK_STARTING
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        release.notify_one();
+
+        let first_res = first.await.unwrap();
+        let second_res = second.await.unwrap();
+        assert_eq!(first_res, Ok("https://first.ngrok.test".to_string()));
+        assert_eq!(second_res, Err("ngrok 隧道已在运行".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        stop_ngrok_tunnel().await.unwrap();
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn start_ngrok_aborts_and_closes_when_sharing_stops_or_port_changes_mid_await() {
+        let _serial = lock_test_mutex();
+        for change_port in [false, true] {
+            let _state = ShareStateGuard::active("/tmp/workspace".to_string(), 51241);
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_clone = closed.clone();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let entered_clone = entered.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_clone = release.clone();
+
+            let task = tokio::spawn(async move {
+                start_ngrok_with_connector(std::time::Duration::from_secs(5), move |_, _| {
+                    let closed = closed_clone.clone();
+                    let entered = entered_clone.clone();
+                    let release = release_clone.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(Box::new(FakeNgrokForwarder {
+                            url: "https://orphan.ngrok.test".to_string(),
+                            closed,
+                        }) as Box<dyn NgrokForwarderControl>)
+                    }
+                })
+                .await
+            });
+
+            entered.notified().await;
+            {
+                let mut state = SHARE_STATE.lock().unwrap();
+                if change_port {
+                    state.port = 51299;
+                } else {
+                    state.active = false;
+                }
+            }
+            release.notify_one();
+
+            let res = task.await.unwrap();
+            assert!(res.is_err(), "expected race cancellation, got {:?}", res);
+            assert!(closed.load(Ordering::SeqCst), "orphan forwarder must close");
+            let state = SHARE_STATE.lock().unwrap();
+            assert!(state.ngrok_url.is_none());
+            assert!(state.ngrok_task.is_none());
+        }
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn start_wms_aborts_orphan_tunnel_on_stop_port_change_or_untrusted_url() {
+        let _serial = lock_test_mutex();
+        let _cfg = WmsCloudConfigGuard::with_logged_in_tunnel(
+            "https://wms.kirov-opensource.com",
+            "bliss-drift",
+        );
+
+        // 1. Sharing stopped during connect -> shutdown signaled and state remains clean
+        {
+            let _state = ShareStateGuard::active("/tmp/workspace".to_string(), 51242);
+            let shutdown_seen = Arc::new(AtomicBool::new(false));
+            let shutdown_seen_clone = shutdown_seen.clone();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let entered_clone = entered.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_clone = release.clone();
+
+            let task = tokio::spawn(async move {
+                start_wms_with_runner(
+                    std::time::Duration::from_secs(5),
+                    || Box::pin(async { Ok(RegistrationMode::Authenticated) }),
+                    move |_, _, _, _, _, url_tx, mut shutdown_rx, _, _, _| {
+                        Box::pin(async move {
+                            entered_clone.notify_one();
+                            release_clone.notified().await;
+                            let _ =
+                                url_tx
+                                    .send(Ok("https://bliss-drift.tunnel.kirov-opensource.com/"
+                                        .to_string()));
+                            let _ = shutdown_rx.changed().await;
+                            shutdown_seen_clone.store(true, Ordering::SeqCst);
+                        })
+                    },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            {
+                let mut state = SHARE_STATE.lock().unwrap();
+                state.active = false;
+            }
+            release.notify_one();
+
+            let res = task.await.unwrap();
+            assert!(res.is_err());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(shutdown_seen.load(Ordering::SeqCst));
+            let state = SHARE_STATE.lock().unwrap();
+            assert!(state.wms_url.is_none());
+            assert!(state.wms_task.is_none());
+            assert!(!state.wms_starting);
+        }
+
+        // 2. Port changed during connect -> shutdown signaled and state remains clean
+        {
+            let _state = ShareStateGuard::active("/tmp/workspace".to_string(), 51243);
+            let shutdown_seen = Arc::new(AtomicBool::new(false));
+            let shutdown_seen_clone = shutdown_seen.clone();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let entered_clone = entered.clone();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_clone = release.clone();
+
+            let task = tokio::spawn(async move {
+                start_wms_with_runner(
+                    std::time::Duration::from_secs(5),
+                    || Box::pin(async { Ok(RegistrationMode::Authenticated) }),
+                    move |_, _, _, _, _, url_tx, mut shutdown_rx, _, _, _| {
+                        Box::pin(async move {
+                            entered_clone.notify_one();
+                            release_clone.notified().await;
+                            let _ =
+                                url_tx
+                                    .send(Ok("https://bliss-drift.tunnel.kirov-opensource.com/"
+                                        .to_string()));
+                            let _ = shutdown_rx.changed().await;
+                            shutdown_seen_clone.store(true, Ordering::SeqCst);
+                        })
+                    },
+                )
+                .await
+            });
+
+            entered.notified().await;
+            {
+                let mut state = SHARE_STATE.lock().unwrap();
+                state.port = 51299;
+            }
+            release.notify_one();
+
+            let res = task.await.unwrap();
+            assert!(res.is_err());
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(shutdown_seen.load(Ordering::SeqCst));
+            let state = SHARE_STATE.lock().unwrap();
+            assert!(state.wms_url.is_none());
+            assert!(state.wms_task.is_none());
+        }
+
+        // 3. Untrusted public URL rejected and tunnel aborted
+        {
+            let _state = ShareStateGuard::active("/tmp/workspace".to_string(), 51244);
+            let res = start_wms_with_runner(
+                std::time::Duration::from_secs(5),
+                || Box::pin(async { Ok(RegistrationMode::Authenticated) }),
+                move |_, _, _, _, _, url_tx, _, _, _, _| {
+                    Box::pin(async move {
+                        let _ = url_tx.send(Ok("https://evil.com/t/bliss-drift/".to_string()));
+                    })
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            let state = SHARE_STATE.lock().unwrap();
+            assert!(state.wms_url.is_none());
+            assert!(state.wms_task.is_none());
+        }
     }
 }
 

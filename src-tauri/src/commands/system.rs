@@ -95,36 +95,404 @@ fn output_with_timeout(cmd: &mut Command, timeout_secs: u64) -> Option<Output> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, PartialEq, Eq)]
 struct WindowsTerminalLaunch {
     program: String,
     args: Vec<String>,
-    current_dir: Option<PathBuf>,
+    current_dir: PathBuf,
+    creation_flags: u32,
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn path_like_executable(value: &str) -> bool {
-    std::path::Path::new(value).is_absolute() || value.contains('\\') || value.contains('/')
+fn is_windows_or_native_absolute(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc_abs = trimmed.starts_with(r"\\") || trimmed.starts_with("//");
+    is_drive_abs || is_unc_abs || std::path::Path::new(trimmed).is_absolute()
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn git_bash_shell_path() -> String {
-    let candidates = [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-    ];
-    for path in &candidates {
-        if std::path::Path::new(path).exists() {
-            return path.to_string();
+fn is_existing_windows_exe(path: &std::path::Path) -> bool {
+    // Use symlink_metadata so WindowsApps App Execution Aliases (reparse points) are recognized.
+    std::fs::symlink_metadata(path)
+        .map(|meta| !meta.is_dir())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_system_root() -> PathBuf {
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if is_windows_or_native_absolute(trimmed) {
+                return PathBuf::from(trimmed);
+            }
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let path = format!(r"{}\Programs\Git\bin\bash.exe", local);
-        if std::path::Path::new(&path).exists() {
-            return path;
+    PathBuf::from(r"C:\Windows")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_system_binary(name: &str) -> PathBuf {
+    let root = windows_system_root();
+    let lower = name.trim().to_ascii_lowercase();
+    let candidates: Vec<PathBuf> = match lower.as_str() {
+        "explorer" | "explorer.exe" => vec![
+            root.join("explorer.exe"),
+            root.join("System32").join("explorer.exe"),
+        ],
+        "powershell" | "powershell.exe" => vec![
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+            root.join("System32").join("powershell.exe"),
+        ],
+        "cmd" | "cmd.exe" => vec![root.join("System32").join("cmd.exe"), root.join("cmd.exe")],
+        "taskkill" | "taskkill.exe" => vec![root.join("System32").join("taskkill.exe")],
+        "where" | "where.exe" => vec![root.join("System32").join("where.exe")],
+        _ => vec![root.join("System32").join(name)],
+    };
+
+    for candidate in &candidates {
+        if is_existing_windows_exe(candidate) {
+            return candidate.clone();
         }
     }
-    "bash.exe".to_string()
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| root.join("System32").join(name))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_env_abs_dir(var: &str, fallback: Option<&str>) -> Option<PathBuf> {
+    if let Ok(val) = std::env::var(var) {
+        let trimmed = val.trim();
+        if is_windows_or_native_absolute(trimmed) {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    fallback.map(PathBuf::from)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_path_entries(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for entry in raw.split(';') {
+        let cleaned = entry.trim().trim_matches('"').trim();
+        if cleaned.is_empty()
+            || cleaned == "."
+            || cleaned == ".."
+            || cleaned.starts_with(r".\")
+            || cleaned.starts_with("./")
+            || cleaned.starts_with(r"..\")
+            || cleaned.starts_with("../")
+            || !is_windows_or_native_absolute(cleaned)
+        {
+            continue;
+        }
+        let dir = PathBuf::from(cleaned);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sanitized_windows_path_dirs() -> Vec<PathBuf> {
+    let Ok(raw) = std::env::var("PATH") else {
+        return Vec::new();
+    };
+    #[cfg(target_os = "windows")]
+    {
+        parse_windows_path_entries(&raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Support both ';' (Windows syntax tests) and ':' (Unix test harness PATH) in tests.
+        if raw.contains(';') {
+            parse_windows_path_entries(&raw)
+        } else {
+            let mut dirs = Vec::new();
+            for dir in std::env::split_paths(&raw) {
+                let s = dir.to_string_lossy();
+                if !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && dir.is_absolute()
+                    && !dirs.contains(&dir)
+                {
+                    dirs.push(dir);
+                }
+            }
+            dirs
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_executable(
+    standard_candidates: &[PathBuf],
+    search_names: &[&str],
+) -> Option<PathBuf> {
+    for candidate in standard_candidates {
+        if is_existing_windows_exe(candidate) {
+            return Some(candidate.clone());
+        }
+    }
+    for dir in sanitized_windows_path_dirs() {
+        for name in search_names {
+            let candidate = dir.join(name);
+            if is_existing_windows_exe(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_program_roots() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    (
+        windows_env_abs_dir("ProgramFiles", Some(r"C:\Program Files")),
+        windows_env_abs_dir("ProgramFiles(x86)", Some(r"C:\Program Files (x86)")),
+        windows_env_abs_dir("LOCALAPPDATA", None),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_git_candidate_paths() -> Vec<PathBuf> {
+    let (pf, pf86, local) = windows_program_roots();
+    let mut out = Vec::new();
+    for base in [pf, pf86].into_iter().flatten() {
+        out.push(base.join("Git").join("cmd").join("git.exe"));
+        out.push(base.join("Git").join("bin").join("git.exe"));
+    }
+    if let Some(local) = local {
+        out.push(
+            local
+                .join("Programs")
+                .join("Git")
+                .join("cmd")
+                .join("git.exe"),
+        );
+        out.push(
+            local
+                .join("Programs")
+                .join("Git")
+                .join("bin")
+                .join("git.exe"),
+        );
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_git_bash_candidate_paths() -> Vec<PathBuf> {
+    let (pf, pf86, local) = windows_program_roots();
+    let mut out = Vec::new();
+    for base in [pf, pf86].into_iter().flatten() {
+        out.push(base.join("Git").join("git-bash.exe"));
+    }
+    if let Some(local) = local {
+        out.push(local.join("Programs").join("Git").join("git-bash.exe"));
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_bash_candidate_paths() -> Vec<PathBuf> {
+    let (pf, pf86, local) = windows_program_roots();
+    let mut out = Vec::new();
+    for base in [pf, pf86].into_iter().flatten() {
+        out.push(base.join("Git").join("bin").join("bash.exe"));
+    }
+    if let Some(local) = local {
+        out.push(
+            local
+                .join("Programs")
+                .join("Git")
+                .join("bin")
+                .join("bash.exe"),
+        );
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_pwsh_candidate_paths() -> Vec<PathBuf> {
+    let (pf, pf86, local) = windows_program_roots();
+    let mut out = Vec::new();
+    for base in [pf, pf86].into_iter().flatten() {
+        out.push(base.join("PowerShell").join("7").join("pwsh.exe"));
+    }
+    if let Some(local) = local {
+        out.push(local.join("Microsoft").join("WindowsApps").join("pwsh.exe"));
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_wt_candidate_paths() -> Vec<PathBuf> {
+    let (_, _, local) = windows_program_roots();
+    let mut out = Vec::new();
+    if let Some(local) = local {
+        out.push(local.join("Microsoft").join("WindowsApps").join("wt.exe"));
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_nu_candidate_paths() -> Vec<PathBuf> {
+    let (pf, _, local) = windows_program_roots();
+    let mut out = Vec::new();
+    if let Some(pf) = pf {
+        out.push(pf.join("nu").join("bin").join("nu.exe"));
+    }
+    if let Some(local) = local {
+        out.push(local.join("Programs").join("nu").join("bin").join("nu.exe"));
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_git_bash_path() -> Option<PathBuf> {
+    resolve_windows_executable(&windows_git_bash_candidate_paths(), &["git-bash.exe"])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_bash_path() -> Option<PathBuf> {
+    resolve_windows_executable(&windows_bash_candidate_paths(), &["bash.exe"])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_pwsh_path() -> Option<PathBuf> {
+    resolve_windows_executable(&windows_pwsh_candidate_paths(), &["pwsh.exe"])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_wt_path() -> Option<PathBuf> {
+    resolve_windows_executable(&windows_wt_candidate_paths(), &["wt.exe"])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_nu_path() -> Option<PathBuf> {
+    resolve_windows_executable(&windows_nu_candidate_paths(), &["nu.exe"])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_editor_candidate_paths(editor: &str) -> (Vec<PathBuf>, &'static [&'static str]) {
+    let (pf, pf86, local) = windows_program_roots();
+    let mut candidates = Vec::new();
+    match editor {
+        "vscode" => {
+            if let Some(ref l) = local {
+                candidates.push(
+                    l.join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("Code.exe"),
+                );
+                candidates.push(
+                    l.join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("bin")
+                        .join("code.cmd"),
+                );
+            }
+            for base in [pf, pf86].into_iter().flatten() {
+                candidates.push(base.join("Microsoft VS Code").join("Code.exe"));
+                candidates.push(base.join("Microsoft VS Code").join("bin").join("code.cmd"));
+            }
+            (candidates, &["code.cmd", "Code.exe", "code.exe"])
+        }
+        "cursor" => {
+            if let Some(ref l) = local {
+                candidates.push(l.join("Programs").join("cursor").join("Cursor.exe"));
+                candidates.push(
+                    l.join("Programs")
+                        .join("cursor")
+                        .join("resources")
+                        .join("app")
+                        .join("bin")
+                        .join("cursor.cmd"),
+                );
+            }
+            if let Some(base) = pf {
+                candidates.push(base.join("Cursor").join("Cursor.exe"));
+            }
+            (candidates, &["cursor.cmd", "Cursor.exe", "cursor.exe"])
+        }
+        "antigravity" => {
+            if let Some(ref l) = local {
+                candidates.push(
+                    l.join("Programs")
+                        .join("Antigravity")
+                        .join("Antigravity.exe"),
+                );
+                candidates.push(
+                    l.join("Programs")
+                        .join("Antigravity")
+                        .join("bin")
+                        .join("antigravity.cmd"),
+                );
+            }
+            if let Some(base) = pf {
+                candidates.push(base.join("Antigravity").join("Antigravity.exe"));
+            }
+            (
+                candidates,
+                &["antigravity.cmd", "Antigravity.exe", "antigravity.exe"],
+            )
+        }
+        "idea" => (candidates, &["idea64.exe", "idea.cmd", "idea.exe"]),
+        "zed" => {
+            if let Some(ref l) = local {
+                candidates.push(l.join("Programs").join("Zed").join("zed.exe"));
+            }
+            if let Some(base) = pf {
+                candidates.push(base.join("Zed").join("zed.exe"));
+            }
+            (candidates, &["zed.exe", "zed.cmd"])
+        }
+        "sublime" => {
+            for base in [pf, pf86].into_iter().flatten() {
+                candidates.push(base.join("Sublime Text").join("sublime_text.exe"));
+                candidates.push(base.join("Sublime Text 3").join("sublime_text.exe"));
+            }
+            (candidates, &["subl.exe", "sublime_text.exe"])
+        }
+        _ => {
+            if let Some(ref l) = local {
+                candidates.push(
+                    l.join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("Code.exe"),
+                );
+            }
+            for base in [pf, pf86].into_iter().flatten() {
+                candidates.push(base.join("Microsoft VS Code").join("Code.exe"));
+            }
+            (candidates, &["code.cmd", "Code.exe", "code.exe"])
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_editor_executable(editor: &str) -> Option<PathBuf> {
+    let (candidates, names) = windows_editor_candidate_paths(editor);
+    resolve_windows_executable(&candidates, names)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -133,18 +501,28 @@ fn windows_shell_command(shell: Option<&str>) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "auto");
     match shell {
-        Some("cmd") => vec!["cmd.exe".to_string()],
-        Some("powershell") => vec!["powershell.exe".to_string()],
-        Some("pwsh") => vec!["pwsh.exe".to_string()],
-        Some("gitbash") | Some("bash") => {
-            vec![
-                git_bash_shell_path(),
-                "--login".to_string(),
-                "-i".to_string(),
-            ]
-        }
-        Some("nu") => vec!["nu.exe".to_string()],
-        Some(other) if path_like_executable(other) => vec![other.to_string()],
+        Some("cmd") => vec![resolve_windows_system_binary("cmd.exe")
+            .to_string_lossy()
+            .into_owned()],
+        Some("powershell") => vec![resolve_windows_system_binary("powershell.exe")
+            .to_string_lossy()
+            .into_owned()],
+        Some("pwsh") => resolve_windows_pwsh_path()
+            .map(|p| vec![p.to_string_lossy().into_owned()])
+            .unwrap_or_default(),
+        Some("gitbash") | Some("bash") => resolve_windows_bash_path()
+            .map(|p| {
+                vec![
+                    p.to_string_lossy().into_owned(),
+                    "--login".to_string(),
+                    "-i".to_string(),
+                ]
+            })
+            .unwrap_or_default(),
+        Some("nu") => resolve_windows_nu_path()
+            .map(|p| vec![p.to_string_lossy().into_owned()])
+            .unwrap_or_default(),
+        Some(other) if is_windows_or_native_absolute(other) => vec![other.to_string()],
         _ => Vec::new(),
     }
 }
@@ -154,91 +532,139 @@ fn build_windows_terminal_launch(
     normalized_path: &str,
     terminal: Option<&str>,
     shell: Option<&str>,
-) -> WindowsTerminalLaunch {
+) -> Result<WindowsTerminalLaunch, String> {
     let term = terminal
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
+    let current_dir = PathBuf::from(normalized_path);
 
     match term {
-        "cmd" => WindowsTerminalLaunch {
-            program: "cmd".to_string(),
-            args: vec![
-                "/c".to_string(),
-                "start".to_string(),
-                "cmd".to_string(),
-                "/k".to_string(),
-                format!("cd /d {}", normalized_path),
-            ],
-            current_dir: None,
-        },
-        "powershell" => WindowsTerminalLaunch {
-            program: "cmd".to_string(),
-            args: vec![
-                "/c".to_string(),
-                "start".to_string(),
-                "powershell".to_string(),
-                "-NoExit".to_string(),
-                "-Command".to_string(),
-                format!("Set-Location '{}'", normalized_path),
-            ],
-            current_dir: None,
-        },
-        "windowsterminal" | "auto" => {
-            let mut args = vec!["-d".to_string(), normalized_path.to_string()];
-            args.extend(windows_shell_command(shell));
-            WindowsTerminalLaunch {
-                program: "wt".to_string(),
-                args,
-                current_dir: None,
-            }
+        "cmd" => Ok(WindowsTerminalLaunch {
+            program: resolve_windows_system_binary("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
+            args: Vec::new(),
+            current_dir,
+            creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+        }),
+        "powershell" => Ok(WindowsTerminalLaunch {
+            program: resolve_windows_system_binary("powershell.exe")
+                .to_string_lossy()
+                .into_owned(),
+            args: Vec::new(),
+            current_dir,
+            creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+        }),
+        "pwsh" => {
+            let pwsh = resolve_windows_pwsh_path()
+                .ok_or_else(|| "未找到 PowerShell 7 (pwsh.exe)".to_string())?;
+            Ok(WindowsTerminalLaunch {
+                program: pwsh.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                current_dir,
+                creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+            })
+        }
+        "bash" => {
+            let bash = resolve_windows_bash_path()
+                .ok_or_else(|| "未找到 Git Bash (bash.exe)".to_string())?;
+            Ok(WindowsTerminalLaunch {
+                program: bash.to_string_lossy().into_owned(),
+                args: vec!["--login".to_string(), "-i".to_string()],
+                current_dir,
+                creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+            })
         }
         "gitbash" => {
-            let candidates = [
-                r"C:\Program Files\Git\git-bash.exe",
-                r"C:\Program Files (x86)\Git\git-bash.exe",
-            ];
-            let mut git_bash_path: Option<String> = None;
-            for path in &candidates {
-                if std::path::Path::new(path).exists() {
-                    git_bash_path = Some(path.to_string());
-                    break;
-                }
-            }
-            if git_bash_path.is_none() {
-                if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    let path = format!(r"{}\Programs\Git\git-bash.exe", local);
-                    if std::path::Path::new(&path).exists() {
-                        git_bash_path = Some(path);
-                    }
-                }
-            }
-            WindowsTerminalLaunch {
-                program: git_bash_path.unwrap_or_else(|| "git-bash.exe".to_string()),
-                args: vec![format!("--cd={}", normalized_path)],
-                current_dir: None,
+            if let Some(git_bash) = resolve_windows_git_bash_path() {
+                Ok(WindowsTerminalLaunch {
+                    program: git_bash.to_string_lossy().into_owned(),
+                    args: vec![format!("--cd={}", normalized_path)],
+                    current_dir,
+                    creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+                })
+            } else if let Some(bash) = resolve_windows_bash_path() {
+                Ok(WindowsTerminalLaunch {
+                    program: bash.to_string_lossy().into_owned(),
+                    args: vec!["--login".to_string(), "-i".to_string()],
+                    current_dir,
+                    creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+                })
+            } else {
+                Err("未找到 Git Bash".to_string())
             }
         }
-        other => WindowsTerminalLaunch {
-            program: other.to_string(),
-            args: Vec::new(),
-            current_dir: Some(PathBuf::from(normalized_path)),
-        },
+        "nu" => {
+            let nu =
+                resolve_windows_nu_path().ok_or_else(|| "未找到 Nushell (nu.exe)".to_string())?;
+            Ok(WindowsTerminalLaunch {
+                program: nu.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                current_dir,
+                creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+            })
+        }
+        "windowsterminal" | "auto" => {
+            if let Some(wt) = resolve_windows_wt_path() {
+                let mut args = vec!["-d".to_string(), normalized_path.to_string()];
+                args.extend(windows_shell_command(shell));
+                Ok(WindowsTerminalLaunch {
+                    program: wt.to_string_lossy().into_owned(),
+                    args,
+                    current_dir,
+                    creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+                })
+            } else if term == "auto" {
+                let fallback_term = match shell.map(str::trim) {
+                    Some("pwsh") => Some("pwsh"),
+                    Some("powershell") => Some("powershell"),
+                    Some("bash") | Some("gitbash") => Some("bash"),
+                    Some("nu") => Some("nu"),
+                    _ => Some("cmd"),
+                };
+                build_windows_terminal_launch(normalized_path, fallback_term, None)
+                    .or_else(|_| build_windows_terminal_launch(normalized_path, Some("cmd"), None))
+            } else {
+                Err("未找到 Windows Terminal (wt.exe)".to_string())
+            }
+        }
+        other => {
+            if is_windows_or_native_absolute(other) {
+                Ok(WindowsTerminalLaunch {
+                    program: other.to_string(),
+                    args: Vec::new(),
+                    current_dir,
+                    creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+                })
+            } else if !other.contains('/') && !other.contains('\\') {
+                let exe_candidate = format!("{other}.exe");
+                let resolved = resolve_windows_executable(&[], &[other, &exe_candidate])
+                    .ok_or_else(|| format!("未找到终端可执行文件: {}", other))?;
+                Ok(WindowsTerminalLaunch {
+                    program: resolved.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    current_dir,
+                    creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
+                })
+            } else {
+                Err(format!("终端路径必须是绝对路径: {}", other))
+            }
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
 fn spawn_windows_terminal_launch(
     launch: &WindowsTerminalLaunch,
-    create_no_window: u32,
 ) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
 
     let mut command = Command::new(&launch.program);
-    command.args(&launch.args).creation_flags(create_no_window);
-    if let Some(dir) = &launch.current_dir {
-        command.current_dir(dir);
-    }
+    command
+        .args(&launch.args)
+        .current_dir(&launch.current_dir)
+        .creation_flags(launch.creation_flags);
     command.spawn()
 }
 
@@ -295,19 +721,17 @@ pub(crate) fn open_in_terminal(
 
     #[cfg(target_os = "windows")]
     {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
         let launch =
-            build_windows_terminal_launch(&normalized, terminal.as_deref(), shell.as_deref());
+            build_windows_terminal_launch(&normalized, terminal.as_deref(), shell.as_deref())?;
         log::info!("[system] Windows terminal launch plan: {:?}", launch);
-        let mut result = spawn_windows_terminal_launch(&launch, CREATE_NO_WINDOW);
+        let mut result = spawn_windows_terminal_launch(&launch);
         if result.is_err() && term == "auto" {
-            let fallback = build_windows_terminal_launch(&normalized, Some("cmd"), None);
+            let fallback = build_windows_terminal_launch(&normalized, Some("cmd"), None)?;
             log::warn!(
                 "[system] Auto terminal launch failed; falling back to: {:?}",
                 fallback
             );
-            result = spawn_windows_terminal_launch(&fallback, CREATE_NO_WINDOW);
+            result = spawn_windows_terminal_launch(&fallback);
         }
 
         match result {
@@ -384,36 +808,67 @@ pub(crate) fn open_editor_at_path(
     // If custom path is provided, use it directly
     if let Some(exe) = custom_path {
         if !exe.is_empty() {
+            #[cfg(target_os = "windows")]
+            let resolved_custom: String = if is_windows_or_native_absolute(exe) {
+                exe.to_string()
+            } else if !exe.contains('/') && !exe.contains('\\') {
+                let exe_candidate = format!("{exe}.exe");
+                let cmd_candidate = format!("{exe}.cmd");
+                resolve_windows_executable(&[], &[exe, &exe_candidate, &cmd_candidate])
+                    .ok_or_else(|| format!("无法打开编辑器 {}：未在安全路径找到可执行文件", exe))?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                return Err(format!("自定义编辑器路径 '{}' 必须是绝对路径", exe));
+            };
+            #[cfg(not(target_os = "windows"))]
+            let resolved_custom: String = exe.to_string();
+
             // On macOS, .app bundles need to be opened via `open -a`
             #[cfg(target_os = "macos")]
-            if exe.ends_with(".app") {
-                match Command::new("open").args(["-a", exe, path]).spawn() {
+            if resolved_custom.ends_with(".app") {
+                match Command::new("open")
+                    .args(["-a", &resolved_custom, path])
+                    .spawn()
+                {
                     Ok(_) => {
                         log::info!(
                             "[system] Spawned custom editor via open -a '{}' for: {}",
-                            exe,
+                            resolved_custom,
                             path
                         );
                         return Ok(());
                     }
                     Err(e) => {
-                        log::error!("[system] Failed to open editor app '{}': {}", exe, e);
-                        return Err(format!("无法打开编辑器 {}：{}", exe, friendly_io_error(&e)));
+                        log::error!(
+                            "[system] Failed to open editor app '{}': {}",
+                            resolved_custom,
+                            e
+                        );
+                        return Err(format!(
+                            "无法打开编辑器 {}：{}",
+                            resolved_custom,
+                            friendly_io_error(&e)
+                        ));
                     }
                 }
             }
             // Codex uses subcommand: `codex app <path>`
             // First invocation launches the app; after a delay, second invocation opens the path.
             let spawn_result = if request.editor == "codex" {
-                Command::new(exe).args(["app", path]).spawn()
+                Command::new(&resolved_custom).args(["app", path]).spawn()
             } else {
-                Command::new(exe).arg(path).spawn()
+                Command::new(&resolved_custom).arg(path).spawn()
             };
             match spawn_result {
                 Ok(_) => {
-                    log::info!("[system] Spawned custom editor '{}' for: {}", exe, path);
+                    log::info!(
+                        "[system] Spawned custom editor '{}' for: {}",
+                        resolved_custom,
+                        path
+                    );
                     if request.editor == "codex" {
-                        let exe_owned = exe.to_string();
+                        let exe_owned = resolved_custom;
                         let path_owned = path.to_string();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(3));
@@ -423,8 +878,16 @@ pub(crate) fn open_editor_at_path(
                     return Ok(());
                 }
                 Err(e) => {
-                    log::error!("[system] Failed to spawn custom editor '{}': {}", exe, e);
-                    return Err(format!("无法打开编辑器 {}：{}", exe, friendly_io_error(&e)));
+                    log::error!(
+                        "[system] Failed to spawn custom editor '{}': {}",
+                        resolved_custom,
+                        e
+                    );
+                    return Err(format!(
+                        "无法打开编辑器 {}：{}",
+                        resolved_custom,
+                        friendly_io_error(&e)
+                    ));
                 }
             }
         }
@@ -483,11 +946,11 @@ pub(crate) fn open_editor_at_path(
 
     #[cfg(target_os = "windows")]
     {
-        let cmd = editor_cli_command(&request.editor);
         if request.editor == "codex" {
             // Windows: Codex is a UWP app, launch via shell:AppsFolder
             let aumid = r"OpenAI.Codex_2p2nqsd0c76g0!App";
-            match Command::new("explorer")
+            let explorer = resolve_windows_system_binary("explorer.exe");
+            match Command::new(&explorer)
                 .arg(format!(r"shell:AppsFolder\{}", aumid))
                 .spawn()
             {
@@ -498,13 +961,21 @@ pub(crate) fn open_editor_at_path(
                 }
             }
         } else {
-            match Command::new(cmd).arg(path).spawn() {
+            let exe = resolve_windows_editor_executable(&request.editor).ok_or_else(|| {
+                let cmd = editor_cli_command(&request.editor);
+                format!("无法打开编辑器 {}：未找到安装路径", cmd)
+            })?;
+            match Command::new(&exe).arg(path).spawn() {
                 Ok(_) => {
-                    log::info!("[system] Spawned {} for: {}", cmd, path);
+                    log::info!("[system] Spawned {} for: {}", exe.display(), path);
                 }
                 Err(e) => {
                     log::error!("[system] Failed to spawn editor process: {}", e);
-                    return Err(format!("无法打开编辑器 {}：{}", cmd, friendly_io_error(&e)));
+                    return Err(format!(
+                        "无法打开编辑器 {}：{}",
+                        exe.display(),
+                        friendly_io_error(&e)
+                    ));
                 }
             }
         }
@@ -567,7 +1038,8 @@ pub(crate) fn reveal_in_finder(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        match Command::new("explorer").arg(&normalized).spawn() {
+        let explorer = resolve_windows_system_binary("explorer.exe");
+        match Command::new(&explorer).arg(&normalized).spawn() {
             Ok(_) => log::info!("[system] Spawned Explorer for: {}", normalized),
             Err(e) => {
                 log::error!("[system] Failed to spawn Explorer: {}", e);
@@ -619,7 +1091,8 @@ pub(crate) fn open_log_dir() -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        match Command::new("explorer").arg(dir_str).spawn() {
+        let explorer = resolve_windows_system_binary("explorer.exe");
+        match Command::new(&explorer).arg(dir_str).spawn() {
             Ok(_) => log::info!("[system] Spawned Explorer for log directory"),
             Err(e) => {
                 log::error!("[system] Failed to open log directory: {}", e);
@@ -817,16 +1290,43 @@ pub struct DetectedTools {
 fn check_executable(name: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        let mut command = Command::new("where");
+        let mut names = vec![name.to_string()];
+        if !name.contains('.') {
+            names.push(format!("{name}.exe"));
+            names.push(format!("{name}.cmd"));
+            names.push(format!("{name}.bat"));
+        }
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some(found) = resolve_windows_executable(&[], &name_refs) {
+            return Some(found.to_string_lossy().into_owned());
+        }
+
+        let safe_dirs = sanitized_windows_path_dirs();
+        if safe_dirs.is_empty() {
+            return None;
+        }
+        let sanitized_path = safe_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
+        let where_bin = resolve_windows_system_binary("where.exe");
+        let mut command = Command::new(&where_bin);
         command
             .arg(name)
+            .current_dir(windows_system_root())
+            .env("PATH", sanitized_path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         hide_command_window(&mut command);
         let output = output_with_timeout(&mut command, TOOL_DETECTION_TIMEOUT_SECS)?;
         if output.status.success() {
             let s = String::from_utf8_lossy(&output.stdout);
-            return s.lines().next().map(|l| l.trim().to_string());
+            return s
+                .lines()
+                .map(|l| l.trim())
+                .find(|l| is_windows_or_native_absolute(l))
+                .map(str::to_string);
         }
         None
     }
@@ -847,6 +1347,42 @@ fn check_executable(name: &str) -> Option<String> {
 }
 
 fn detect_git() -> Vec<DetectedTool> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut ordered_paths: Vec<String> = Vec::new();
+        for candidate in windows_git_candidate_paths() {
+            if is_existing_windows_exe(&candidate) {
+                let s = candidate.to_string_lossy().into_owned();
+                if !ordered_paths.contains(&s) {
+                    ordered_paths.push(s);
+                }
+            }
+        }
+        for dir in sanitized_windows_path_dirs() {
+            let candidate = dir.join("git.exe");
+            if is_existing_windows_exe(&candidate) {
+                let s = candidate.to_string_lossy().into_owned();
+                if !ordered_paths.contains(&s) {
+                    ordered_paths.push(s);
+                }
+            }
+        }
+        for path in crate::utils::discover_git_executable_paths() {
+            if is_windows_or_native_absolute(&path) && !ordered_paths.contains(&path) {
+                ordered_paths.push(path);
+            }
+        }
+        return ordered_paths
+            .into_iter()
+            .map(|path| DetectedTool {
+                id: "git".into(),
+                name: "Git".into(),
+                path,
+                icon: None,
+            })
+            .collect();
+    }
+    #[cfg(not(target_os = "windows"))]
     crate::utils::discover_git_executable_paths()
         .into_iter()
         .map(|path| DetectedTool {
@@ -916,53 +1452,34 @@ fn detect_terminals() -> Vec<DetectedTool> {
         results.push(DetectedTool {
             id: "cmd".into(),
             name: "CMD".into(),
-            path: "cmd.exe".into(),
+            path: resolve_windows_system_binary("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
             icon: None,
         });
         results.push(DetectedTool {
             id: "powershell".into(),
             name: "PowerShell".into(),
-            path: "powershell.exe".into(),
+            path: resolve_windows_system_binary("powershell.exe")
+                .to_string_lossy()
+                .into_owned(),
             icon: None,
         });
-        if check_executable("wt").is_some() {
+        if let Some(wt) = resolve_windows_wt_path() {
             results.push(DetectedTool {
                 id: "windowsterminal".into(),
                 name: "Windows Terminal".into(),
-                path: "wt.exe".into(),
+                path: wt.to_string_lossy().into_owned(),
                 icon: None,
             });
         }
-        // Git Bash terminal — keep in sync with build_windows_terminal_launch() in this file.
-        let mut gitbash_terminal_found = false;
-        let git_bash_terminal_candidates = [
-            r"C:\Program Files\Git\git-bash.exe",
-            r"C:\Program Files (x86)\Git\git-bash.exe",
-        ];
-        for p in &git_bash_terminal_candidates {
-            if std::path::Path::new(p).exists() {
-                results.push(DetectedTool {
-                    id: "gitbash".into(),
-                    name: "Git Bash".into(),
-                    path: p.to_string(),
-                    icon: None,
-                });
-                gitbash_terminal_found = true;
-                break;
-            }
-        }
-        if !gitbash_terminal_found {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let p = format!(r"{}\Programs\Git\git-bash.exe", local);
-                if std::path::Path::new(&p).exists() {
-                    results.push(DetectedTool {
-                        id: "gitbash".into(),
-                        name: "Git Bash".into(),
-                        path: p,
-                        icon: None,
-                    });
-                }
-            }
+        if let Some(git_bash) = resolve_windows_git_bash_path() {
+            results.push(DetectedTool {
+                id: "gitbash".into(),
+                name: "Git Bash".into(),
+                path: git_bash.to_string_lossy().into_owned(),
+                icon: None,
+            });
         }
     }
 
@@ -1078,7 +1595,8 @@ $result = @($found.Values)
 if ($result.Count -gt 0) { ConvertTo-Json -InputObject $result -Compress } else { Write-Output '[]' }
 "#;
 
-    let mut command = Command::new("powershell");
+    let ps_bin = resolve_windows_system_binary("powershell.exe");
+    let mut command = Command::new(&ps_bin);
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .stdout(std::process::Stdio::piped())
@@ -1238,7 +1756,30 @@ fn detect_editors() -> Vec<DetectedTool> {
             }
         }
 
-        // Secondary: CLI detection for tools in PATH but absent from registry
+        // Secondary: standard ProgramFiles / LocalAppData paths before sanitized PATH
+        let standard_fallbacks: &[(&str, &str)] = &[
+            ("vscode", "Visual Studio Code"),
+            ("cursor", "Cursor"),
+            ("antigravity", "Antigravity"),
+            ("idea", "IntelliJ IDEA"),
+            ("zed", "Zed"),
+            ("sublime", "Sublime Text"),
+        ];
+        for (id, name) in standard_fallbacks {
+            if !results.iter().any(|r| r.id == *id) {
+                let (candidates, _) = windows_editor_candidate_paths(id);
+                if let Some(found) = resolve_windows_executable(&candidates, &[]) {
+                    results.push(DetectedTool {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        path: found.to_string_lossy().into_owned(),
+                        icon: None,
+                    });
+                }
+            }
+        }
+
+        // Tertiary: CLI detection for tools in sanitized PATH but absent from registry/standard dirs
         // (e.g., installed via scoop / winget without standard registry entries)
         let cli_fallback: &[(&str, &str, &str)] = &[
             ("code.cmd", "vscode", "Visual Studio Code"),
@@ -1264,7 +1805,8 @@ fn detect_editors() -> Vec<DetectedTool> {
 
         // Codex UWP (Windows Store app — not in the standard uninstall registry)
         if !results.iter().any(|r| r.id == "codex") {
-            let mut command = Command::new("powershell");
+            let ps_bin = resolve_windows_system_binary("powershell.exe");
+            let mut command = Command::new(&ps_bin);
             command
                 .args(["-NoProfile", "-Command", "Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -ExpandProperty InstallLocation"])
                 .stdout(std::process::Stdio::piped())
@@ -1334,21 +1876,21 @@ fn detect_shells() -> Vec<DetectedTool> {
     #[cfg(target_os = "windows")]
     {
         // PowerShell 7+ (pwsh)
-        if let Some(path) = check_executable("pwsh") {
+        if let Some(path) = resolve_windows_pwsh_path() {
             results.push(DetectedTool {
                 id: "pwsh".into(),
                 name: "PowerShell 7".into(),
-                path,
+                path: path.to_string_lossy().into_owned(),
                 icon: None,
             });
         }
         // Windows PowerShell 5.x
-        let ps5 = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-        if std::path::Path::new(ps5).exists() {
+        let ps5 = resolve_windows_system_binary("powershell.exe");
+        if is_existing_windows_exe(&ps5) {
             results.push(DetectedTool {
                 id: "powershell".into(),
                 name: "Windows PowerShell".into(),
-                path: ps5.to_string(),
+                path: ps5.to_string_lossy().into_owned(),
                 icon: None,
             });
         }
@@ -1356,46 +1898,26 @@ fn detect_shells() -> Vec<DetectedTool> {
         results.push(DetectedTool {
             id: "cmd".into(),
             name: "CMD".into(),
-            path: "cmd.exe".into(),
+            path: resolve_windows_system_binary("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
             icon: None,
         });
-        // Git Bash — keep in sync with git_bash_shell_path() in this file.
-        let mut git_bash_found = false;
-        let git_bash_system_candidates = [
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files (x86)\Git\bin\bash.exe",
-        ];
-        for p in &git_bash_system_candidates {
-            if std::path::Path::new(p).exists() {
-                results.push(DetectedTool {
-                    id: "bash".into(),
-                    name: "Git Bash".into(),
-                    path: p.to_string(),
-                    icon: None,
-                });
-                git_bash_found = true;
-                break;
-            }
-        }
-        if !git_bash_found {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let p = format!(r"{}\Programs\Git\bin\bash.exe", local);
-                if std::path::Path::new(&p).exists() {
-                    results.push(DetectedTool {
-                        id: "bash".into(),
-                        name: "Git Bash".into(),
-                        path: p,
-                        icon: None,
-                    });
-                }
-            }
+        // Git Bash
+        if let Some(bash) = resolve_windows_bash_path() {
+            results.push(DetectedTool {
+                id: "bash".into(),
+                name: "Git Bash".into(),
+                path: bash.to_string_lossy().into_owned(),
+                icon: None,
+            });
         }
         // Nushell
-        if let Some(path) = check_executable("nu") {
+        if let Some(nu) = resolve_windows_nu_path() {
             results.push(DetectedTool {
                 id: "nu".into(),
                 name: "Nushell".into(),
-                path,
+                path: nu.to_string_lossy().into_owned(),
                 icon: None,
             });
         }
@@ -1460,7 +1982,8 @@ pub fn terminate_process_impl(pid: u32) -> Result<(), String> {
     // leave those handles open and the archive would still be blocked.
     #[cfg(target_os = "windows")]
     let output = {
-        let mut command = Command::new("taskkill");
+        let taskkill = resolve_windows_system_binary("taskkill.exe");
+        let mut command = Command::new(&taskkill);
         command.args(["/PID", &pid.to_string(), "/T", "/F"]);
         hide_command_window(&mut command);
         command
@@ -1780,22 +2303,134 @@ fn pid_rss_bytes(_pid: u32) -> u64 {
 
 // ==================== 更新镜像检测 ====================
 
-/// 通过 gh-proxy.org 镜像检测最新版本（仅检测，不下载）
-/// 返回 JSON: { "version": "...", "pub_date": "...", "notes": "..." }
+fn parse_and_validate_mirror_manifest(
+    manifest: &serde_json::Value,
+    current_version: &str,
+) -> Result<serde_json::Value, String> {
+    let version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Mirror manifest missing valid 'version' field".to_string())?;
+
+    let is_newer = crate::mirror::is_newer_semver(version, current_version)
+        .map_err(|e| format!("Invalid mirror manifest version '{}': {}", version, e))?;
+    if !is_newer {
+        return Err(format!(
+            "Mirror manifest version '{}' is not newer than current version '{}'",
+            version, current_version
+        ));
+    }
+
+    if let Some(platforms) = manifest.get("platforms") {
+        let obj = platforms
+            .as_object()
+            .ok_or_else(|| "Mirror manifest 'platforms' must be an object".to_string())?;
+        for (platform, info) in obj {
+            let url_str = info
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("Platform '{}' missing download url", platform))?;
+            crate::mirror::validate_https_public_url(url_str)
+                .map_err(|e| format!("Unsafe download URL for {}: {}", platform, e))?;
+        }
+    }
+
+    let pub_date = manifest
+        .get("pub_date")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let notes = manifest
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    Ok(serde_json::json!({
+        "version": version,
+        "pub_date": pub_date,
+        "notes": notes,
+        "current_version": current_version,
+    }))
+}
+
+fn prepare_mirror_download_manifest(
+    mirror_url: &str,
+    manifest: &mut serde_json::Value,
+    current_version: &str,
+    local_port: u16,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "Update manifest missing valid 'version' field".to_string())?
+        .to_string();
+
+    let is_newer = crate::mirror::is_newer_semver(&version, current_version)
+        .map_err(|e| format!("Invalid update manifest version '{}': {}", version, e))?;
+    if !is_newer {
+        return Err(format!(
+            "Update rejected: manifest version '{}' is not newer than current version '{}'",
+            version, current_version
+        ));
+    }
+
+    let mut proxied_urls = std::collections::HashMap::new();
+    let platforms_obj = manifest
+        .get_mut("platforms")
+        .and_then(|p| p.as_object_mut())
+        .ok_or_else(|| "Update manifest missing valid 'platforms' object".to_string())?;
+    if platforms_obj.is_empty() {
+        return Err("Update manifest 'platforms' must not be empty".to_string());
+    }
+
+    for (platform, info) in platforms_obj.iter_mut() {
+        let url_val = info
+            .get_mut("url")
+            .ok_or_else(|| format!("Platform '{}' missing download url", platform))?;
+        let url_str = url_val
+            .as_str()
+            .ok_or_else(|| format!("Platform '{}' url must be a string", platform))?;
+        crate::mirror::validate_https_public_url(url_str)
+            .map_err(|e| format!("Unsafe download URL for {}: {}", platform, e))?;
+        let proxied = crate::mirror::build_proxied_url(mirror_url, url_str)
+            .map_err(|e| format!("Unsafe proxied URL for {}: {}", platform, e))?;
+        log::info!(
+            "[system] Validated proxied URL for {}: {}",
+            platform,
+            proxied
+        );
+        proxied_urls.insert(platform.clone(), proxied);
+        *url_val = serde_json::Value::String(format!(
+            "https://127.0.0.1:{}/bundle/{}",
+            local_port,
+            urlencoding::encode(platform)
+        ));
+    }
+
+    if let Some(top_url) = manifest.get("url").and_then(|v| v.as_str()) {
+        crate::mirror::validate_https_public_url(top_url)
+            .map_err(|e| format!("Unsafe manifest download URL: {}", e))?;
+    }
+
+    Ok(proxied_urls)
+}
+
+/// 通过镜像检测最新版本（仅检测，不下载）
+/// 返回 JSON: { "version": "...", "pub_date": "...", "notes": "...", "current_version": "..." }
 #[tauri::command]
 pub(crate) async fn check_mirror_update(mirror_url: String) -> Result<serde_json::Value, String> {
     log::info!("[system] Checking mirror for updates via {}...", mirror_url);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
 
     let github_url =
         "https://github.com/guoyongchang/worktree-manager/releases/latest/download/latest.json";
-    let endpoint = format!("{}{}", mirror_url, github_url);
-    let resp = client
-        .get(&endpoint)
-        .send()
+    let endpoint = crate::mirror::build_proxied_url(&mirror_url, github_url)
+        .map_err(|e| format!("Failed to fetch mirror manifest: {}", e))?;
+    let resp = crate::mirror::ssrf_safe_get(&endpoint, Duration::from_secs(15))
         .await
         .map_err(|e| format!("Failed to fetch mirror manifest: {}", e))?;
 
@@ -1808,92 +2443,177 @@ pub(crate) async fn check_mirror_update(mirror_url: String) -> Result<serde_json
         .await
         .map_err(|e| format!("Failed to parse mirror manifest: {}", e))?;
 
-    let version = manifest
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let pub_date = manifest
-        .get("pub_date")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let notes = manifest
-        .get("notes")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
+    let summary = parse_and_validate_mirror_manifest(&manifest, env!("CARGO_PKG_VERSION"))?;
     log::info!(
         "[system] Mirror latest version: {} (pub_date: {})",
-        version,
-        pub_date
+        summary["version"],
+        summary["pub_date"]
     );
 
-    Ok(serde_json::json!({
-        "version": version,
-        "pub_date": pub_date,
-        "notes": notes,
-        "current_version": env!("CARGO_PKG_VERSION"),
-    }))
+    Ok(summary)
 }
 
 // ==================== 更新镜像下载 ====================
 
 /// 通过镜像下载更新的内部实现（单个镜像源）
 async fn download_with_mirror(mirror_url: &str) -> Result<(), String> {
+    use axum::{
+        body::Body,
+        extract::{Path as AxumPath, State},
+        http::{HeaderMap, HeaderValue, StatusCode},
+        response::{IntoResponse, Response},
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
     use tauri::Emitter;
     use tauri_plugin_updater::UpdaterExt;
 
-    // 1. Fetch latest.json from GitHub (via mirror)
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
+    let normalized_mirror = crate::mirror::validate_mirror_url(mirror_url)
+        .map_err(|e| format!("Failed to fetch update manifest: {}", e))?;
 
+    // 1. Fetch latest.json from GitHub (via mirror) with full anti-SSRF protection
     let github_manifest =
         "https://github.com/guoyongchang/worktree-manager/releases/latest/download/latest.json";
-    let endpoint = format!("{}{}", mirror_url, github_manifest);
-    let resp = client
-        .get(&endpoint)
-        .send()
+    let endpoint = crate::mirror::build_proxied_url(normalized_mirror.as_str(), github_manifest)
+        .map_err(|e| format!("Failed to fetch update manifest: {}", e))?;
+    let resp = crate::mirror::ssrf_safe_get(&endpoint, Duration::from_secs(30))
         .await
         .map_err(|e| format!("Failed to fetch update manifest: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed to fetch update manifest: HTTP {}",
+            resp.status()
+        ));
+    }
     let mut manifest: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| format!("Failed to parse update manifest: {}", e))?;
 
-    // 2. Modify all platform download URLs to use the mirror
-    if let Some(platforms) = manifest.get_mut("platforms") {
-        if let Some(obj) = platforms.as_object_mut() {
-            for (platform, info) in obj.iter_mut() {
-                if let Some(url_val) = info.get_mut("url") {
-                    if let Some(url_str) = url_val.as_str() {
-                        let proxied = format!("{}{}", mirror_url, url_str);
-                        log::info!("[system] Proxied URL for {}: {}", platform, proxied);
-                        *url_val = serde_json::Value::String(proxied);
-                    }
-                }
-            }
-        }
-    }
-
-    let manifest_body = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
-
-    // 3. Start a temporary local HTTP server to serve the modified manifest
+    // 2. Bind temporary local HTTPS server and validate SemVer + all platform download URLs
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Failed to bind local server: {}", e))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let router = axum::Router::new().route(
-        "/latest.json",
-        axum::routing::get(move || {
-            let body = manifest_body.clone();
-            async move { body }
-        }),
-    );
+    let proxied_urls = prepare_mirror_download_manifest(
+        normalized_mirror.as_str(),
+        &mut manifest,
+        env!("CARGO_PKG_VERSION"),
+        port,
+    )?;
+    let manifest_body = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
+
+    // 3. Configure ephemeral TLS cert & pinned client trust store (no danger_accept_invalid_certs)
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certs = crate::tls::generate_self_signed(&[])?;
+    let cert_chain: Vec<rustls_pki_types::CertificateDer<'static>> = {
+        let mut reader = std::io::BufReader::new(certs.cert_pem.as_bytes());
+        rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to parse local TLS cert: {}", e))?
+    };
+    let key_der = {
+        let mut reader = std::io::BufReader::new(certs.key_pem.as_bytes());
+        rustls_pemfile::private_key(&mut reader)
+            .map_err(|e| format!("Failed to parse local TLS key: {}", e))?
+            .ok_or_else(|| "Missing local TLS private key".to_string())?
+    };
+
+    let mut server_tls_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(cert_chain.clone(), key_der)
+        .map_err(|e| format!("Failed to build local TLS server config: {}", e))?;
+    server_tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls_config));
+
+    let mut root_store = rustls::RootCertStore::empty();
+    for cert in &cert_chain {
+        root_store
+            .add(cert.clone())
+            .map_err(|e| format!("Failed to trust local TLS cert: {}", e))?;
+    }
+    let mut client_tls_config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    client_tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    #[derive(Clone)]
+    struct LocalUpdaterProxyState {
+        token: String,
+        manifest_body: String,
+        proxied_urls: Arc<HashMap<String, String>>,
+    }
+
+    let local_token = uuid::Uuid::new_v4().to_string();
+    let proxy_state = LocalUpdaterProxyState {
+        token: local_token.clone(),
+        manifest_body,
+        proxied_urls: Arc::new(proxied_urls),
+    };
+
+    let router = axum::Router::new()
+        .route(
+            "/latest.json",
+            axum::routing::get(
+                |headers: HeaderMap, State(state): State<LocalUpdaterProxyState>| async move {
+                    let valid = headers
+                        .get("x-local-updater-token")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(state.token.as_str());
+                    if !valid {
+                        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(state.manifest_body))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                },
+            ),
+        )
+        .route(
+            "/bundle/{platform}",
+            axum::routing::get(
+                |headers: HeaderMap,
+                 AxumPath(platform): AxumPath<String>,
+                 State(state): State<LocalUpdaterProxyState>| async move {
+                    let valid = headers
+                        .get("x-local-updater-token")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(state.token.as_str());
+                    if !valid {
+                        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+                    }
+                    let Some(target_url) = state.proxied_urls.get(&platform).cloned() else {
+                        return (StatusCode::NOT_FOUND, "Unknown platform").into_response();
+                    };
+                    match crate::mirror::ssrf_safe_get(&target_url, Duration::from_secs(300)).await
+                    {
+                        Ok(upstream) if upstream.status().is_success() => {
+                            let mut builder = Response::builder().status(StatusCode::OK);
+                            if let Some(len) = upstream.content_length() {
+                                if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+                                    builder = builder.header("content-length", hv);
+                                }
+                            }
+                            builder
+                                .body(Body::from_stream(upstream.bytes_stream()))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                })
+                        }
+                        Ok(upstream) => (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Upstream returned HTTP {}", upstream.status()),
+                        )
+                            .into_response(),
+                        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(proxy_state);
 
     struct AbortServerOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -1906,30 +2626,60 @@ async fn download_with_mirror(mirror_url: &str) -> Result<(), String> {
     }
 
     let server_handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.ok();
+        loop {
+            let Ok((tcp_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = tls_acceptor.clone();
+            let app = router.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
+                    return;
+                };
+                let io = hyper_util::rt::TokioIo::new(tls_stream);
+                let service = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let mut app = app.clone();
+                        async move {
+                            use tower::Service;
+                            app.call(req).await
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, service)
+                    .await;
+            });
+        }
     });
     let mut server_guard = AbortServerOnDrop(Some(server_handle));
 
-    // 4. Create a new updater instance pointing to the local endpoint
-    let local_endpoint: url::Url = format!("http://127.0.0.1:{}/latest.json", port)
+    // 4. Create updater pointing to the local HTTPS endpoint with pinned ephemeral cert
+    let local_endpoint: url::Url = format!("https://127.0.0.1:{}/latest.json", port)
         .parse()
         .map_err(|e: url::ParseError| e.to_string())?;
 
-    log::info!("[system] Local manifest server at: {}", local_endpoint);
+    log::info!(
+        "[system] Local HTTPS manifest server at: {}",
+        local_endpoint
+    );
 
     let updater = crate::state::with_app_handle(|app| {
-        app.updater_builder()
+        let builder = app
+            .updater_builder()
             .endpoints(vec![local_endpoint.clone()])
-            .map_err(|e| format!("Failed to set endpoints: {}", e))
-            .and_then(|builder| {
-                builder
-                    .build()
-                    .map_err(|e| format!("Failed to build updater: {}", e))
-            })
+            .map_err(|e| format!("Failed to set endpoints: {}", e))?
+            .no_proxy()
+            .header("x-local-updater-token", &local_token)
+            .map_err(|e| format!("Failed to set updater header: {}", e))?
+            .configure_client(move |cb| cb.tls_backend_preconfigured(client_tls_config.clone()));
+        builder
+            .build()
+            .map_err(|e| format!("Failed to build updater: {}", e))
     })
     .ok_or_else(|| "App handle unavailable".to_string())??;
 
-    // 5. Check for update (reads from local server → gets proxied download URLs)
+    // 5. Check for update (reads from local HTTPS server → bundles proxied via ssrf_safe_get)
     let update: Option<tauri_plugin_updater::Update> = updater
         .check()
         .await
@@ -2004,11 +2754,18 @@ pub(crate) async fn download_update_via_mirror(mirror_url: String) -> Result<(),
         mirror_url
     );
 
+    crate::mirror::validate_mirror_url(&mirror_url)
+        .map_err(|e| format!("Failed to fetch update manifest: {}", e))?;
+
     // Build fallback list: primary mirror + cached available mirrors (up to 3 total)
     let mut fallback_list = vec![mirror_url.clone()];
     let cached = crate::mirror::get_cached_results();
     for r in &cached {
-        if r.available && r.url != mirror_url && fallback_list.len() < 3 {
+        if r.available
+            && r.url != mirror_url
+            && crate::mirror::validate_mirror_url(&r.url).is_ok()
+            && fallback_list.len() < 3
+        {
             fallback_list.push(r.url.clone());
         }
     }
@@ -2080,6 +2837,7 @@ pub(crate) async fn speed_test_single_mirror(
     mirror_url: String,
 ) -> Result<crate::mirror::MirrorTestResult, String> {
     log::info!("[system] Speed testing single mirror: {}", mirror_url);
+    crate::mirror::validate_mirror_url(&mirror_url)?;
     crate::mirror::speed_test_single(&mirror_url)
         .await
         .ok_or_else(|| format!("Mirror not found: {}", mirror_url))
@@ -2094,6 +2852,9 @@ pub(crate) fn get_mirror_sources() -> Vec<crate::mirror::MirrorSource> {
 /// 保存用户自定义镜像源到 global.json
 #[tauri::command]
 pub(crate) fn save_custom_mirrors(mirrors: Vec<crate::types::CustomMirror>) -> Result<(), String> {
+    for mirror in &mirrors {
+        crate::mirror::validate_mirror_url(&mirror.url)?;
+    }
     let mut config = crate::config::load_global_config();
     config.custom_mirrors = mirrors;
     crate::config::save_global_config_internal(&config)?;
@@ -2138,7 +2899,6 @@ pub fn get_app_icon_internal(path: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{pending_crash_report, CrashReport};
-    use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
     use once_cell::sync::Lazy;
     use serde_json::json;
     use serial_test::serial;
@@ -2147,7 +2907,6 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
-    use tokio::net::TcpListener;
 
     static SYSTEM_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -2281,57 +3040,11 @@ mod tests {
         panic!("recorded command args were not written to {:?}", record);
     }
 
-    async fn spawn_manifest_server(
-        status: StatusCode,
-        body: serde_json::Value,
-    ) -> Result<(String, tokio::task::JoinHandle<()>), String> {
-        let app = Router::new().route(
-            "/{*path}",
-            get(move || {
-                let body = body.clone();
-                async move {
-                    if status.is_success() {
-                        Json(body).into_response()
-                    } else {
-                        (status, body.to_string()).into_response()
-                    }
-                }
-            }),
-        );
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) => return Err(format!("local bind unavailable: {}", err)),
-        };
-        let addr = listener.local_addr().expect("manifest server addr");
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        Ok((format!("http://{}/", addr), handle))
-    }
-
-    async fn spawn_text_server(
-        status: StatusCode,
-        body: &'static str,
-    ) -> Result<(String, tokio::task::JoinHandle<()>), String> {
-        let app = Router::new().route(
-            "/{*path}",
-            get(move || async move { (status, body).into_response() }),
-        );
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(err) => return Err(format!("local bind unavailable: {}", err)),
-        };
-        let addr = listener.local_addr().expect("text server addr");
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        Ok((format!("http://{}/", addr), handle))
-    }
-
     fn command_for_script(script: &str) -> Command {
         #[cfg(target_os = "windows")]
         {
-            let mut command = Command::new("cmd");
+            let cmd = resolve_windows_system_binary("cmd.exe");
+            let mut command = Command::new(&cmd);
             command.args(["/C", script]);
             command
         }
@@ -2343,22 +3056,47 @@ mod tests {
         }
     }
 
+    fn create_fake_exe(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fake parent dir");
+        }
+        std::fs::write(path, b"fake").expect("write fake exe");
+    }
+
     #[serial]
     #[test]
     fn windows_terminal_uses_requested_shell_instead_of_default_profile() {
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let local_appdata = temp.path().join("LocalAppData");
+        let sys_root = temp.path().join("Windows");
+        let pf = temp.path().join("ProgramFiles");
+        let pf86 = temp.path().join("ProgramFilesX86");
+        let wt_exe = local_appdata.join("Microsoft/WindowsApps/wt.exe");
+        let cmd_exe = sys_root.join("System32/cmd.exe");
+        create_fake_exe(&wt_exe);
+        create_fake_exe(&cmd_exe);
+        let _local = EnvVarGuard::set("LOCALAPPDATA", &local_appdata);
+        let _root = EnvVarGuard::set("SystemRoot", &sys_root);
+        let _pf = EnvVarGuard::set("ProgramFiles", &pf);
+        let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", &pf86);
+        let _path = EnvVarGuard::set("PATH", "");
+
         let launch =
-            build_windows_terminal_launch(r"C:\repo", Some("windowsterminal"), Some("cmd"));
+            build_windows_terminal_launch(r"C:\repo", Some("windowsterminal"), Some("cmd"))
+                .expect("build wt launch");
 
         assert_eq!(
             launch,
             WindowsTerminalLaunch {
-                program: "wt".to_string(),
+                program: wt_exe.to_string_lossy().into_owned(),
                 args: vec![
                     "-d".to_string(),
                     r"C:\repo".to_string(),
-                    "cmd.exe".to_string(),
+                    cmd_exe.to_string_lossy().into_owned(),
                 ],
-                current_dir: None,
+                current_dir: PathBuf::from(r"C:\repo"),
+                creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
             }
         );
     }
@@ -2370,14 +3108,16 @@ mod tests {
             r"C:\repo",
             Some(r"C:\Tools\WezTerm\wezterm-gui.exe"),
             None,
-        );
+        )
+        .expect("custom absolute path");
 
         assert_eq!(
             launch,
             WindowsTerminalLaunch {
                 program: r"C:\Tools\WezTerm\wezterm-gui.exe".to_string(),
                 args: Vec::new(),
-                current_dir: Some(PathBuf::from(r"C:\repo")),
+                current_dir: PathBuf::from(r"C:\repo"),
+                creation_flags: WINDOWS_CREATE_NEW_CONSOLE,
             }
         );
     }
@@ -2464,28 +3204,137 @@ mod tests {
     #[serial]
     #[test]
     fn windows_shell_command_maps_shell_ids_and_custom_paths() {
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sys_root = temp.path().join("Windows");
+        let pf = temp.path().join("ProgramFiles");
+        let pf86 = temp.path().join("ProgramFilesX86");
+        let local = temp.path().join("LocalAppData");
+        let cmd_exe = sys_root.join("System32/cmd.exe");
+        let pwsh_exe = pf.join("PowerShell/7/pwsh.exe");
+        let bash_exe = pf.join("Git/bin/bash.exe");
+        create_fake_exe(&cmd_exe);
+        create_fake_exe(&pwsh_exe);
+        create_fake_exe(&bash_exe);
+        let _root = EnvVarGuard::set("SystemRoot", &sys_root);
+        let _pf = EnvVarGuard::set("ProgramFiles", &pf);
+        let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", &pf86);
+        let _local = EnvVarGuard::set("LOCALAPPDATA", &local);
+        let _path = EnvVarGuard::set("PATH", "");
+
         assert!(windows_shell_command(None).is_empty());
         assert!(windows_shell_command(Some("auto")).is_empty());
-        assert_eq!(windows_shell_command(Some("cmd")), vec!["cmd.exe"]);
-        assert_eq!(windows_shell_command(Some("pwsh")), vec!["pwsh.exe"]);
+        assert_eq!(
+            windows_shell_command(Some("cmd")),
+            vec![cmd_exe.to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            windows_shell_command(Some("pwsh")),
+            vec![pwsh_exe.to_string_lossy().into_owned()]
+        );
         assert_eq!(
             windows_shell_command(Some(r"C:\Tools\nu.exe")),
             vec![r"C:\Tools\nu.exe"]
         );
+        assert!(windows_shell_command(Some(r".\relative\nu.exe")).is_empty());
 
         let bash = windows_shell_command(Some("bash"));
         assert_eq!(bash.len(), 3);
+        assert_eq!(bash[0], bash_exe.to_string_lossy());
         assert_eq!(bash[1], "--login");
         assert_eq!(bash[2], "-i");
     }
 
     #[serial]
     #[test]
-    fn path_like_executable_detects_absolute_and_separator_paths() {
-        assert!(path_like_executable(r"C:\Tools\app.exe"));
-        assert!(path_like_executable("/usr/local/bin/app"));
-        assert!(path_like_executable("relative/app"));
-        assert!(!path_like_executable("cmd"));
+    fn resolve_windows_system_binary_never_returns_bare_names() {
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sys_root = temp.path().join("Windows");
+        let _root = EnvVarGuard::set("SystemRoot", &sys_root);
+
+        let explorer = resolve_windows_system_binary("explorer.exe");
+        let cmd = resolve_windows_system_binary("cmd.exe");
+        let ps = resolve_windows_system_binary("powershell.exe");
+        let taskkill = resolve_windows_system_binary("taskkill.exe");
+        let where_bin = resolve_windows_system_binary("where.exe");
+
+        assert_eq!(explorer, sys_root.join("explorer.exe"));
+        assert_eq!(cmd, sys_root.join("System32").join("cmd.exe"));
+        assert_eq!(
+            ps,
+            sys_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        );
+        assert_eq!(taskkill, sys_root.join("System32").join("taskkill.exe"));
+        assert_eq!(where_bin, sys_root.join("System32").join("where.exe"));
+
+        // Relative / poisoned SystemRoot is ignored in favor of canonical fallback
+        let _bad_root = EnvVarGuard::set("SystemRoot", ".");
+        assert_eq!(
+            resolve_windows_system_binary("cmd.exe"),
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("cmd.exe")
+        );
+    }
+
+    #[serial]
+    #[test]
+    fn windows_path_sanitization_skips_empty_and_dot_and_prefers_standard_dirs() {
+        let _serial = lock_system_test();
+        let parsed = parse_windows_path_entries(
+            r#";.;..;.\bin;./bin;relative\dir;C:\Tools\Git\cmd;"C:\Program Files\Git\bin";"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from(r"C:\Tools\Git\cmd"),
+                PathBuf::from(r"C:\Program Files\Git\bin"),
+            ]
+        );
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pf = temp.path().join("ProgramFiles");
+        let pf86 = temp.path().join("ProgramFilesX86");
+        let local = temp.path().join("LocalAppData");
+        let path_dir = temp.path().join("PathDir");
+        let std_pwsh = pf.join("PowerShell/7/pwsh.exe");
+        let path_pwsh = path_dir.join("pwsh.exe");
+        create_fake_exe(&std_pwsh);
+        create_fake_exe(&path_pwsh);
+        let _pf = EnvVarGuard::set("ProgramFiles", &pf);
+        let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", &pf86);
+        let _local = EnvVarGuard::set("LOCALAPPDATA", &local);
+        let _path = EnvVarGuard::set("PATH", format!(".;;relative;{}", path_dir.display()));
+
+        // Standard ProgramFiles path is preferred over PATH entry
+        assert_eq!(resolve_windows_pwsh_path(), Some(std_pwsh));
+
+        // Standard ProgramFiles/LocalAppData git.exe & editor resolution
+        let std_git = pf.join("Git").join("cmd").join("git.exe");
+        let path_git = path_dir.join("git.exe");
+        create_fake_exe(&std_git);
+        create_fake_exe(&path_git);
+        assert_eq!(
+            resolve_windows_executable(&windows_git_candidate_paths(), &["git.exe"]),
+            Some(std_git)
+        );
+
+        let local_code = local
+            .join("Programs")
+            .join("Microsoft VS Code")
+            .join("Code.exe");
+        let path_code = path_dir.join("code.cmd");
+        create_fake_exe(&local_code);
+        create_fake_exe(&path_code);
+        assert_eq!(
+            resolve_windows_editor_executable("vscode"),
+            Some(local_code)
+        );
     }
 
     #[serial]
@@ -2502,78 +3351,106 @@ mod tests {
     #[serial]
     #[test]
     fn gitbash_terminal_launch_builds_cd_argument_without_spawning() {
-        let launch = build_windows_terminal_launch(r"C:\repo", Some("gitbash"), None);
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pf = temp.path().join("ProgramFiles");
+        let pf86 = temp.path().join("ProgramFilesX86");
+        let local = temp.path().join("LocalAppData");
+        let gb_exe = pf.join("Git/git-bash.exe");
+        create_fake_exe(&gb_exe);
+        let _pf = EnvVarGuard::set("ProgramFiles", &pf);
+        let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", &pf86);
+        let _local = EnvVarGuard::set("LOCALAPPDATA", &local);
+        let _path = EnvVarGuard::set("PATH", "");
 
-        assert!(launch.program.ends_with("git-bash.exe"), "{launch:?}");
+        let launch = build_windows_terminal_launch(r"C:\repo", Some("gitbash"), None)
+            .expect("gitbash launch");
+
+        assert_eq!(launch.program, gb_exe.to_string_lossy());
         assert_eq!(launch.args, vec![r"--cd=C:\repo".to_string()]);
-        assert_eq!(launch.current_dir, None);
+        assert_eq!(launch.current_dir, PathBuf::from(r"C:\repo"));
+        assert_eq!(launch.creation_flags, WINDOWS_CREATE_NEW_CONSOLE);
     }
 
     #[serial]
     #[test]
-    fn windows_terminal_cmd_launch_plan_uses_start_and_cd() {
-        let launch = build_windows_terminal_launch(r"C:\repo with spaces", Some("cmd"), None);
+    fn windows_terminal_cmd_and_powershell_launch_plans_avoid_shell_interpolation() {
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let sys_root = temp.path().join("Windows");
+        let cmd_exe = sys_root.join("System32/cmd.exe");
+        let ps_exe = sys_root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        create_fake_exe(&cmd_exe);
+        create_fake_exe(&ps_exe);
+        let _root = EnvVarGuard::set("SystemRoot", &sys_root);
 
-        assert_eq!(launch.program, "cmd");
-        assert_eq!(
-            launch.args,
-            vec![
-                "/c".to_string(),
-                "start".to_string(),
-                "cmd".to_string(),
-                "/k".to_string(),
-                r"cd /d C:\repo with spaces".to_string()
-            ]
-        );
-        assert_eq!(launch.current_dir, None);
+        let evil_dir = r"C:\repo & calc.exe; $(whoami)'";
+
+        let cmd_launch =
+            build_windows_terminal_launch(evil_dir, Some("cmd"), None).expect("direct cmd launch");
+        assert_eq!(cmd_launch.program, cmd_exe.to_string_lossy());
+        assert!(cmd_launch.args.is_empty());
+        assert_eq!(cmd_launch.current_dir, PathBuf::from(evil_dir));
+        assert_eq!(cmd_launch.creation_flags, WINDOWS_CREATE_NEW_CONSOLE);
+
+        let ps_launch = build_windows_terminal_launch(evil_dir, Some("powershell"), None)
+            .expect("direct powershell launch");
+        assert_eq!(ps_launch.program, ps_exe.to_string_lossy());
+        assert!(ps_launch.args.is_empty());
+        assert_eq!(ps_launch.current_dir, PathBuf::from(evil_dir));
+        assert_eq!(ps_launch.creation_flags, WINDOWS_CREATE_NEW_CONSOLE);
     }
 
     #[serial]
     #[test]
-    fn windows_terminal_powershell_launch_plan_sets_location() {
+    fn windows_terminal_auto_launch_plan_appends_requested_shell_and_falls_back_safely() {
+        let _serial = lock_system_test();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let local_appdata = temp.path().join("LocalAppData");
+        let pf = temp.path().join("ProgramFiles");
+        let pf86 = temp.path().join("ProgramFilesX86");
+        let sys_root = temp.path().join("Windows");
+        let wt_exe = local_appdata.join("Microsoft/WindowsApps/wt.exe");
+        let pwsh_exe = pf.join("PowerShell/7/pwsh.exe");
+        create_fake_exe(&wt_exe);
+        create_fake_exe(&pwsh_exe);
+        let _local = EnvVarGuard::set("LOCALAPPDATA", &local_appdata);
+        let _pf = EnvVarGuard::set("ProgramFiles", &pf);
+        let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", &pf86);
+        let _root = EnvVarGuard::set("SystemRoot", &sys_root);
+        let _path = EnvVarGuard::set("PATH", "");
+
         let launch =
-            build_windows_terminal_launch(r"C:\repo with spaces", Some("powershell"), None);
-
-        assert_eq!(launch.program, "cmd");
-        assert_eq!(
-            launch.args,
-            vec![
-                "/c".to_string(),
-                "start".to_string(),
-                "powershell".to_string(),
-                "-NoExit".to_string(),
-                "-Command".to_string(),
-                r"Set-Location 'C:\repo with spaces'".to_string()
-            ]
-        );
-        assert_eq!(launch.current_dir, None);
-    }
-
-    #[serial]
-    #[test]
-    fn windows_terminal_auto_launch_plan_appends_requested_shell() {
-        let launch = build_windows_terminal_launch(r"C:\repo", Some("auto"), Some("pwsh"));
-
-        assert_eq!(launch.program, "wt");
+            build_windows_terminal_launch(r"C:\repo", Some("auto"), Some("pwsh")).expect("wt+pwsh");
+        assert_eq!(launch.program, wt_exe.to_string_lossy());
         assert_eq!(
             launch.args,
             vec![
                 "-d".to_string(),
                 r"C:\repo".to_string(),
-                "pwsh.exe".to_string()
+                pwsh_exe.to_string_lossy().into_owned(),
             ]
         );
-        assert_eq!(launch.current_dir, None);
+        assert_eq!(launch.current_dir, PathBuf::from(r"C:\repo"));
+        assert_eq!(launch.creation_flags, WINDOWS_CREATE_NEW_CONSOLE);
+
+        // When wt.exe does not exist, auto falls back directly to resolved pwsh.exe (or cmd.exe)
+        std::fs::remove_file(&wt_exe).unwrap();
+        let fallback = build_windows_terminal_launch(r"C:\repo", Some("auto"), Some("pwsh"))
+            .expect("fallback to pwsh");
+        assert_eq!(fallback.program, pwsh_exe.to_string_lossy());
+        assert!(fallback.args.is_empty());
+        assert_eq!(fallback.current_dir, PathBuf::from(r"C:\repo"));
+        assert_eq!(fallback.creation_flags, WINDOWS_CREATE_NEW_CONSOLE);
     }
 
     #[serial]
     #[test]
-    fn windows_terminal_custom_launch_plan_sets_current_dir() {
-        let launch = build_windows_terminal_launch(r"C:\repo", Some("custom-term"), None);
-
-        assert_eq!(launch.program, "custom-term");
-        assert!(launch.args.is_empty());
-        assert_eq!(launch.current_dir, Some(PathBuf::from(r"C:\repo")));
+    fn windows_terminal_rejects_relative_and_unresolved_custom_terminal_names() {
+        let _serial = lock_system_test();
+        let _path = EnvVarGuard::set("PATH", "");
+        assert!(build_windows_terminal_launch(r"C:\repo", Some("custom-term"), None).is_err());
+        assert!(build_windows_terminal_launch(r"C:\repo", Some(r".\evil.exe"), None).is_err());
     }
 
     #[serial]
@@ -2916,57 +3793,130 @@ mod tests {
     }
 
     #[serial]
-    #[tokio::test]
-    async fn check_mirror_update_parses_manifest_and_adds_current_version() {
-        let Ok((base_url, server)) = spawn_manifest_server(
-            StatusCode::OK,
-            json!({
+    #[test]
+    fn mirror_manifest_validation_enforces_semver_anti_downgrade_and_https_urls() {
+        let valid = json!({
+            "version": "9.8.7",
+            "pub_date": "2026-06-11T00:00:00Z",
+            "notes": "unit manifest",
+            "platforms": {
+                "darwin-aarch64": {
+                    "url": "https://github.com/guoyongchang/worktree-manager/releases/download/v9.8.7/app.tar.gz",
+                    "signature": "sig"
+                }
+            }
+        });
+        let parsed = parse_and_validate_mirror_manifest(&valid, env!("CARGO_PKG_VERSION"))
+            .expect("newer valid manifest");
+        assert_eq!(parsed["version"], "9.8.7");
+        assert_eq!(parsed["pub_date"], "2026-06-11T00:00:00Z");
+        assert_eq!(parsed["notes"], "unit manifest");
+        assert_eq!(parsed["current_version"], env!("CARGO_PKG_VERSION"));
+
+        // Reject missing, malformed, equal, or older SemVer
+        for bad_version in [
+            json!({}),
+            json!({"version": ""}),
+            json!({"version": "0.1.2"}),
+            json!({"version": "0.1.1"}),
+            json!({"version": "not-semver"}),
+        ] {
+            assert!(
+                parse_and_validate_mirror_manifest(&bad_version, "0.1.2").is_err(),
+                "expected {:?} to be rejected",
+                bad_version
+            );
+        }
+
+        // Reject non-https or SSRF platform URLs
+        for bad_url in [
+            "http://github.com/a/b.tar.gz",
+            "https://127.0.0.1/app.tar.gz",
+            "https://169.254.169.254/latest",
+            "https://localhost/app.tar.gz",
+            "https://internal.local/app.tar.gz",
+            "https://user:pass@github.com/a/b.tar.gz",
+        ] {
+            let mut m = json!({
                 "version": "9.8.7",
-                "pub_date": "2026-06-11T00:00:00Z",
-                "notes": "unit manifest"
-            }),
+                "platforms": {
+                    "darwin-aarch64": {
+                        "url": bad_url,
+                        "signature": "sig"
+                    }
+                }
+            });
+            assert!(parse_and_validate_mirror_manifest(&m, "0.1.2").is_err());
+            assert!(prepare_mirror_download_manifest(
+                "https://gh-proxy.org/",
+                &mut m,
+                "0.1.2",
+                5555
+            )
+            .is_err());
+        }
+
+        let mut dl_manifest = valid.clone();
+        let map = prepare_mirror_download_manifest(
+            "https://gh-proxy.org/",
+            &mut dl_manifest,
+            "0.1.2",
+            5555,
         )
-        .await
-        else {
-            // The managed sandbox can deny loopback binds; avoid external APIs in that case.
-            return;
-        };
-
-        let manifest = check_mirror_update(base_url)
-            .await
-            .expect("mirror manifest");
-        server.abort();
-
-        assert_eq!(manifest["version"], "9.8.7");
-        assert_eq!(manifest["pub_date"], "2026-06-11T00:00:00Z");
-        assert_eq!(manifest["notes"], "unit manifest");
-        assert_eq!(manifest["current_version"], env!("CARGO_PKG_VERSION"));
+        .expect("prepare download manifest");
+        assert_eq!(
+            map.get("darwin-aarch64").map(String::as_str),
+            Some("https://gh-proxy.org/https://github.com/guoyongchang/worktree-manager/releases/download/v9.8.7/app.tar.gz")
+        );
+        assert_eq!(
+            dl_manifest["platforms"]["darwin-aarch64"]["url"],
+            "https://127.0.0.1:5555/bundle/darwin-aarch64"
+        );
     }
 
     #[serial]
     #[tokio::test]
-    async fn check_mirror_update_reports_non_success_http_status() {
-        let Ok((base_url, server)) =
-            spawn_manifest_server(StatusCode::BAD_GATEWAY, json!({"error": "bad mirror"})).await
-        else {
-            // The managed sandbox can deny loopback binds; avoid external APIs in that case.
-            return;
-        };
-
-        let err = check_mirror_update(base_url).await.unwrap_err();
-        server.abort();
-
-        assert_eq!(err, "Mirror returned HTTP 502 Bad Gateway");
-    }
-
-    #[serial]
-    #[tokio::test]
-    async fn check_mirror_update_reports_invalid_mirror_url_without_http() {
-        let err = check_mirror_update("not a url".to_string())
-            .await
-            .unwrap_err();
-
-        assert!(err.contains("Failed to fetch mirror manifest"), "{err}");
+    async fn mirror_commands_reject_invalid_http_and_ssrf_urls() {
+        for bad_mirror in [
+            "not a url",
+            "http://gh-proxy.org/",
+            "http://127.0.0.1:8080/",
+            "https://127.0.0.1/",
+            "https://localhost/",
+            "https://169.254.169.254/",
+            "https://[::ffff:10.0.0.1]/",
+            "https://foo.local/",
+            "https://foo.internal/",
+            "https://user:pass@gh-proxy.org/",
+        ] {
+            let check_err = check_mirror_update(bad_mirror.to_string())
+                .await
+                .unwrap_err();
+            assert!(
+                check_err.contains("Failed to fetch mirror manifest"),
+                "{bad_mirror}: {check_err}"
+            );
+            assert!(
+                download_update_via_mirror(bad_mirror.to_string())
+                    .await
+                    .is_err(),
+                "{bad_mirror} download should fail"
+            );
+            assert!(
+                speed_test_single_mirror(bad_mirror.to_string())
+                    .await
+                    .is_err(),
+                "{bad_mirror} speed test should fail"
+            );
+            assert!(
+                save_custom_mirrors(vec![crate::types::CustomMirror {
+                    name: "bad".to_string(),
+                    url: bad_mirror.to_string(),
+                }])
+                .is_err(),
+                "{bad_mirror} save_custom_mirrors should fail"
+            );
+        }
     }
 
     #[serial]
@@ -3152,30 +4102,7 @@ mod tests {
 
     #[serial]
     #[tokio::test]
-    async fn mirror_update_handles_missing_fields_invalid_json_and_unknown_speed_url() {
-        let Ok((base_url, missing_fields_server)) =
-            spawn_manifest_server(StatusCode::OK, json!({})).await
-        else {
-            return;
-        };
-        let manifest = check_mirror_update(base_url)
-            .await
-            .expect("missing fields default to empty strings");
-        missing_fields_server.abort();
-        assert_eq!(manifest["version"], "");
-        assert_eq!(manifest["pub_date"], "");
-        assert_eq!(manifest["notes"], "");
-        assert_eq!(manifest["current_version"], env!("CARGO_PKG_VERSION"));
-
-        let Ok((bad_url, bad_json_server)) =
-            spawn_text_server(StatusCode::OK, "not valid json").await
-        else {
-            return;
-        };
-        let err = check_mirror_update(bad_url).await.unwrap_err();
-        bad_json_server.abort();
-        assert!(err.contains("Failed to parse mirror manifest"), "{err}");
-
+    async fn mirror_update_handles_unknown_speed_url() {
         let speed_err = speed_test_single_mirror("https://not-a-configured-mirror.invalid/".into())
             .await
             .unwrap_err();
