@@ -487,16 +487,6 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
       setInitStatus(null);
     }
     adapterRef.current.write(data);
-
-    if (!window._terminalRefreshed) {
-      window._terminalRefreshed = true;
-      setTimeout(() => {
-        if (adapterRef.current) adapterRef.current.refresh(0, adapterRef.current.rows - 1);
-      }, 100);
-      setTimeout(() => {
-        if (adapterRef.current) adapterRef.current.refresh(0, adapterRef.current.rows - 1);
-      }, 500);
-    }
   }, []);
 
   useEffect(() => {
@@ -711,6 +701,7 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
           scrollback: TERMINAL.SCROLLBACK_LINES,
           linkHandler: (uri) => openLink(uri),
           onRendererFallback: () => onRendererFallbackRef.current?.(),
+          onFontsLoaded: () => handleResizeRef.current(false),
         });
 
         if (initGenerationRef.current !== generation || adapterRef.current !== adapter) return;
@@ -906,13 +897,6 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
 
       // --- PTY initialization (same as before) ---
       try {
-        await Promise.race([
-          document.fonts.ready,
-          new Promise(r => setTimeout(r, 100))
-        ]);
-      } catch (_e) { /* ignore */ }
-
-      try {
         adapter.fit();
       } catch (_e) {
         console.warn('[terminal] adapter.fit() failed during init', _e);
@@ -1085,10 +1069,21 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
       if (isTauri()) startReading();
       // Small delay ensures DOM is fully rendered before resize. Becoming visible means this
       // client is now the active view, so force-assert its size (last-focused client wins).
+      let rafId: number | null = null;
       const resizeTimer = setTimeout(() => {
         handleResize(true);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          const adapter = adapterRef.current;
+          if (adapter && mountedRef.current) {
+            adapter.refresh(0, Math.max(0, adapter.rows - 1));
+          }
+        });
       }, 50);
-      return () => clearTimeout(resizeTimer);
+      return () => {
+        clearTimeout(resizeTimer);
+        if (rafId !== null) cancelAnimationFrame(rafId);
+      };
     }
     // Desktop terminals stay mounted across worktree switches to preserve PTY state,
     // so keep draining output even while hidden. Stopping polling here can let large
@@ -1289,10 +1284,5 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
     </div>
   );
 });
-declare global {
-  interface Window {
-    _terminalRefreshed?: boolean;
-  }
-}
 
 export const Terminal = memo(TerminalInner);

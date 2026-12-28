@@ -18,9 +18,6 @@ export const TERMINAL = {
   DESKTOP_READ_WAIT_MS: 250,
   SCROLLBACK_LINES: 5000,
   BROADCAST_RATE_LIMIT_MS: 100,
-  // Terminal resize settings
-  RESIZE_TRIGGER_OFFSET: 5,
-  RESIZE_DELAY_MS: 50,
 } as const;
 
 export function getTerminalMaxHeight(viewportHeight: number): number {

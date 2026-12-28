@@ -3,7 +3,7 @@
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { Unicode11Addon } from '@xterm/addon-unicode11'
+import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { SearchAddon } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
@@ -45,6 +45,36 @@ const XTERM_THEME = {
   brightWhite: '#ffffff',
 } as const
 
+async function waitForTerminalFonts(
+  fontSize: number,
+  fontFamily: string,
+  timeoutMs = 800,
+): Promise<void> {
+  if (typeof document === 'undefined' || !document.fonts) return
+  const primaryFamily = fontFamily.split(',')[0]?.trim()
+  const waiters: Array<Promise<unknown>> = []
+  try {
+    if (primaryFamily && typeof document.fonts.load === 'function') {
+      waiters.push(document.fonts.load(`${fontSize}px ${primaryFamily}`).catch(() => {}))
+    }
+    if (document.fonts.ready) {
+      waiters.push(document.fonts.ready.catch(() => {}))
+    }
+    if (waiters.length === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs)
+    })
+    try {
+      await Promise.race([Promise.all(waiters), timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  } catch {
+    // Font Loading API unavailable or rejected — proceed with fallback metrics.
+  }
+}
+
 export class XtermAdapter implements TerminalAdapter {
   private term: Terminal | null = null
   private fitAddon: FitAddon | null = null
@@ -55,6 +85,9 @@ export class XtermAdapter implements TerminalAdapter {
   private commandDetection: CommandDetection | null = null
   private webglAddon: WebglAddon | null = null
   private searchAddon: SearchAddon | null = null
+  private unicodeAddon: UnicodeGraphemesAddon | null = null
+  private disposed = false
+  private fontLoadHandler: (() => void) | null = null
 
   get cols(): number {
     return this.term?.cols ?? 80
@@ -65,6 +98,10 @@ export class XtermAdapter implements TerminalAdapter {
   }
 
   async mount(container: HTMLElement, options: TerminalOptions): Promise<void> {
+    this.disposed = false
+    await waitForTerminalFonts(options.fontSize, options.fontFamily, 800)
+    if (this.disposed) return
+
     const term = new Terminal({
       theme: options.theme ? { ...XTERM_THEME, ...options.theme } : XTERM_THEME,
       fontSize: options.fontSize,
@@ -72,7 +109,10 @@ export class XtermAdapter implements TerminalAdapter {
       cursorBlink: options.cursorBlink,
       cursorStyle: options.cursorStyle,
       scrollback: options.scrollback,
-      convertEol: true,
+      // Real PTYs handle cooked-mode LF->CRLF (ONLCR / ConPTY). Enabling convertEol
+      // breaks raw-mode TUI apps (agy, vim, Claude Code, Codex) that send bare \n
+      // (cud1=^J) to move down one row while keeping the current column.
+      convertEol: false,
       allowProposedApi: true,
     })
 
@@ -91,10 +131,11 @@ export class XtermAdapter implements TerminalAdapter {
       term.element.style.height = '100%'
     }
 
-    // Unicode11: correct CJK character widths
-    const unicode11 = new Unicode11Addon()
-    term.loadAddon(unicode11)
-    term.unicode.activeVersion = '11'
+    // Unicode 18 + grapheme clusters: accurate CJK, emoji, VS16/ZWJ, and symbol widths
+    const unicodeGraphemes = new UnicodeGraphemesAddon()
+    term.loadAddon(unicodeGraphemes)
+    term.unicode.activeVersion = '15-graphemes'
+    this.unicodeAddon = unicodeGraphemes
 
     // WebGL: GPU-accelerated rendering with fallback.
     // auto mode keeps WebKit on the DOM renderer (WebglAddon used to paint blank
@@ -127,9 +168,27 @@ export class XtermAdapter implements TerminalAdapter {
     this.oscParser = new OscParser()
     term.loadAddon(this.oscParser)
     this.commandDetection = new CommandDetection(this.oscParser, term)
+
+    // Re-measure and clear cached glyphs if web fonts finish loading after timeout.
+    if (typeof document !== 'undefined' && typeof document.fonts?.addEventListener === 'function') {
+      const onFontsLoadingDone = () => {
+        if (this.disposed || !this.term) return
+        this.clearTextureAtlas()
+        this.fit()
+        this.refresh(0, Math.max(0, this.rows - 1))
+        options.onFontsLoaded?.()
+      }
+      this.fontLoadHandler = onFontsLoadingDone
+      document.fonts.addEventListener('loadingdone', onFontsLoadingDone)
+    }
   }
 
   dispose(): void {
+    this.disposed = true
+    if (this.fontLoadHandler && typeof document !== 'undefined') {
+      document.fonts?.removeEventListener?.('loadingdone', this.fontLoadHandler)
+      this.fontLoadHandler = null
+    }
     if (this.dblclickHandler && this.container) {
       this.container.removeEventListener('dblclick', this.dblclickHandler)
       this.dblclickHandler = null
@@ -140,6 +199,8 @@ export class XtermAdapter implements TerminalAdapter {
     this.oscParser = null
     this.searchAddon?.dispose()
     this.searchAddon = null
+    this.unicodeAddon?.dispose()
+    this.unicodeAddon = null
     this.webglAddon?.dispose()
     this.webglAddon = null
     this.term?.dispose()
@@ -213,6 +274,10 @@ export class XtermAdapter implements TerminalAdapter {
     this.term?.refresh(start, end)
   }
 
+  clearTextureAtlas(): void {
+    this.term?.clearTextureAtlas()
+  }
+
   getSelection(): string {
     return this.term?.getSelection() ?? ''
   }
@@ -278,7 +343,7 @@ export class XtermAdapter implements TerminalAdapter {
     const unicodeVersion = this.term?.unicode.activeVersion ?? 'unknown'
     const addons: string[] = []
     if (this.webglAddon) addons.push('WebGL')
-    addons.push('Unicode11 (v' + unicodeVersion + ')')
+    addons.push('UnicodeGraphemes (v' + unicodeVersion + ')')
     if (this.searchAddon) addons.push('Search')
     if (this.fitAddon) addons.push('FitAddon')
     const fontSize = this.term?.options.fontSize ?? 'unknown'

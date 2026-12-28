@@ -13,11 +13,14 @@ const mockWsManager = vi.hoisted(() => ({
 }));
 
 let keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+let mountOptions: { onFontsLoaded?: () => void } | null = null;
 
 const mockAdapter = {
   cols: 80,
   rows: 24,
-  mount: vi.fn(async () => {}),
+  mount: vi.fn(async (_container: HTMLElement, options: { onFontsLoaded?: () => void }) => {
+    mountOptions = options;
+  }),
   dispose: vi.fn(),
   write: vi.fn(),
   paste: vi.fn(),
@@ -67,6 +70,9 @@ vi.mock('../terminal', () => ({
 describe('Terminal', () => {
   beforeEach(() => {
     keyHandler = null;
+    mountOptions = null;
+    mockAdapter.cols = 80;
+    mockAdapter.rows = 24;
     vi.clearAllMocks();
     callBackend.mockImplementation(async (command: string) => {
       if (command === 'pty_exists') return false;
@@ -181,6 +187,47 @@ describe('Terminal', () => {
 
     await waitFor(() => {
       expect(mockAdapter.mount).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('refreshes the terminal when becoming visible again', async () => {
+    const { rerender } = render(<Terminal cwd="F:/repo" visible />);
+    await waitFor(() => {
+      expect(mockAdapter.mount).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(callBackend).toHaveBeenCalledWith('pty_create', expect.any(Object));
+    });
+
+    mockAdapter.refresh.mockClear();
+    rerender(<Terminal cwd="F:/repo" visible={false} />);
+    rerender(<Terminal cwd="F:/repo" visible />);
+
+    await waitFor(() => {
+      expect(mockAdapter.refresh).toHaveBeenCalledWith(0, 23);
+    });
+  });
+
+  it('resizes the PTY when fonts finish loading late', async () => {
+    render(<Terminal cwd="F:/repo" visible />);
+    await waitFor(() => {
+      expect(mountOptions?.onFontsLoaded).toBeTypeOf('function');
+    });
+    await waitFor(() => {
+      expect(callBackend).toHaveBeenCalledWith('pty_resize', expect.any(Object));
+    });
+
+    callBackend.mockClear();
+    mockAdapter.cols = 100;
+    mockAdapter.rows = 30;
+    mountOptions?.onFontsLoaded?.();
+
+    await waitFor(() => {
+      expect(callBackend).toHaveBeenCalledWith('pty_resize', {
+        sessionId: 'pty-F:-repo',
+        cols: 100,
+        rows: 30,
+      });
     });
   });
 });

@@ -593,6 +593,8 @@ pub struct PtySession {
     broadcast_tx: broadcast::Sender<Vec<u8>>,
     /// Ring buffer of recent PTY output for replaying to new subscribers.
     replay_buffer: Arc<Mutex<VecDeque<u8>>>,
+    /// Last (cols, rows) applied to the PTY master, used to skip redundant TIOCSWINSZ / SIGWINCH.
+    last_size: (u16, u16),
 }
 
 impl PtySession {
@@ -767,7 +769,7 @@ impl PtyManager {
         let desktop_notify_clone = desktop_notify.clone();
 
         // Create broadcast channel for WebSocket subscribers
-        let (broadcast_tx, _) = broadcast::channel::<Vec<u8>>(256);
+        let (broadcast_tx, _) = broadcast::channel::<Vec<u8>>(1024);
         let broadcast_tx_clone = broadcast_tx.clone();
 
         // Replay buffer shared with reader thread
@@ -777,7 +779,7 @@ impl PtyManager {
 
         // Spawn a thread to read from PTY
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
@@ -831,6 +833,7 @@ impl PtyManager {
             cwd: cwd.to_string(),
             broadcast_tx,
             replay_buffer,
+            last_size: (cols, rows),
         };
         self.sessions
             .write()
@@ -920,9 +923,12 @@ impl PtyManager {
             "Session not found".to_string()
         })?;
 
-        let session = session_arc
+        let mut session = session_arc
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
+        if session.last_size == (cols, rows) {
+            return Ok(());
+        }
         session
             .master
             .resize(PtySize {
@@ -932,6 +938,7 @@ impl PtyManager {
                 pixel_height: 0,
             })
             .map_err(|e| format!("Resize error: {}", e))?;
+        session.last_size = (cols, rows);
         Ok(())
     }
 
@@ -1708,5 +1715,41 @@ mod tests {
         assert!(!path_is_within_prefix("/root/wt/feature-extra", &prefix));
         assert!(!path_is_within_prefix("/root/wt/feature2", &prefix));
         assert!(!path_is_within_prefix("/root/other", &prefix));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[serial]
+    #[test]
+    fn resize_session_deduplicates_identical_dimensions_and_tracks_changes() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let mut manager = PtyManager::new();
+        let cwd = tempfile::tempdir().expect("pty cwd");
+        let id = unique_session_id("resize-dedup");
+
+        manager
+            .create_session(&id, cwd.path().to_str().unwrap(), 80, 24, Some("/bin/sh"))
+            .expect("create session");
+
+        let read_last_size = |mgr: &PtyManager| -> (u16, u16) {
+            let sessions = mgr.sessions.read().unwrap();
+            let size = sessions.get(&id).unwrap().lock().unwrap().last_size;
+            size
+        };
+
+        assert_eq!(read_last_size(&manager), (80, 24));
+        // Repeating the same dimensions is a no-op returning Ok(()).
+        manager.resize_session(&id, 80, 24).expect("noop resize");
+        assert_eq!(read_last_size(&manager), (80, 24));
+        // Changing dimensions updates last_size and succeeds.
+        manager.resize_session(&id, 120, 40).expect("real resize");
+        assert_eq!(read_last_size(&manager), (120, 40));
+        manager
+            .resize_session(&id, 120, 40)
+            .expect("second noop resize");
+        assert_eq!(read_last_size(&manager), (120, 40));
+
+        manager.close_session(&id, "unit test cleanup").unwrap();
     }
 }

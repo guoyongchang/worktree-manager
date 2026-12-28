@@ -12,7 +12,7 @@
  * Bump XTERM_ADAPTER_REVISION to remount live Terminal instances after
  * renderer policy changes.
  */
-export const XTERM_ADAPTER_REVISION = 4
+export const XTERM_ADAPTER_REVISION = 5
 
 export const RENDERER_PREFERENCE_KEY = 'wm_terminal_renderer'
 

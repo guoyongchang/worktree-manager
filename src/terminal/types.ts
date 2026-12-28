@@ -33,6 +33,7 @@ export interface TerminalOptions {
   cursorBlink: boolean
   linkHandler?: (uri: string) => void
   onRendererFallback?: () => void
+  onFontsLoaded?: () => void
 }
 
 export interface TerminalDimensions {
@@ -82,6 +83,7 @@ export interface TerminalAdapter {
   scrollLines(lines: number): void
   scrollToBottom(): void
   setMobileKeyboardPolicy(mode: 'none' | 'text'): void
+  clearTextureAtlas?(): void
 
   // Debug info (optional)
   getDebugInfo?(): Record<string, string>

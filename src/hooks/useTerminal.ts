@@ -510,11 +510,6 @@ export function useTerminal(
     }
 
     scheduleBroadcast();
-    // Trigger terminal resize
-    setTerminalHeight(prev => prev - TERMINAL.RESIZE_TRIGGER_OFFSET);
-    setTimeout(() => {
-      setTerminalHeight(prev => prev + TERMINAL.RESIZE_TRIGGER_OFFSET);
-    }, TERMINAL.RESIZE_DELAY_MS);
   }, [scheduleBroadcast]);
 
   const handleCloseTerminalTab = useCallback((path: string) => {
