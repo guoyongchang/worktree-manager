@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use tauri::Emitter;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -76,10 +77,8 @@ use crate::{
     SwitchBranchRequest,
     // Direct functions (no window context)
     WorkspaceConfig,
-    AUTH_RATE_LIMITER,
     CONNECTED_CLIENTS,
     LOCK_BROADCAST,
-    NONCE_CACHE,
     PTY_MANAGER,
     SHARE_STATE,
     TERMINAL_STATE_BROADCAST,
@@ -260,9 +259,47 @@ async fn h_create_workspace(Json(args): Json<AddWsArgs>) -> Response {
 
 // -- Workspace management (with window/session context) --
 
-async fn h_set_window_workspace(headers: HeaderMap, Json(args): Json<Value>) -> Response {
+fn active_shared_workspace() -> Option<String> {
+    let state = SHARE_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    if state.active {
+        state.workspace_path.as_deref().map(normalize_path)
+    } else {
+        None
+    }
+}
+
+async fn h_set_window_workspace(
+    headers: HeaderMap,
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let sid = session_id(&headers);
-    let ws_path = normalize_path(&get_param(&args, "workspace_path"));
+    let ws_path = if is_remote {
+        let Some(shared_ws) = active_shared_workspace() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Sharing is not active").into_response();
+        };
+        let requested = args
+            .get("workspacePath")
+            .or_else(|| args.get("workspace_path"));
+        if let Some(val) = requested {
+            if !val.is_null() {
+                let Some(raw) = val.as_str() else {
+                    return (StatusCode::FORBIDDEN, "Invalid workspacePath").into_response();
+                };
+                if raw.trim().is_empty() || !middleware::is_same_workspace(raw, &shared_ws) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Workspace is outside the shared workspace",
+                    )
+                        .into_response();
+                }
+            }
+        }
+        shared_ws
+    } else {
+        normalize_path(&get_param(&args, "workspace_path"))
+    };
     result_ok(set_window_workspace_impl(&sid, ws_path))
 }
 
@@ -277,8 +314,21 @@ async fn h_switch_workspace(headers: HeaderMap, Json(args): Json<Value>) -> Resp
     result_ok(switch_workspace_impl(&sid, path))
 }
 
-async fn h_get_workspace_config(headers: HeaderMap) -> Response {
+async fn h_get_workspace_config(
+    headers: HeaderMap,
+    remote: Option<Extension<RequestRemoteFlag>>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let sid = session_id(&headers);
+    if is_remote {
+        let Some(shared_ws) = active_shared_workspace() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Sharing is not active").into_response();
+        };
+        let _ = set_window_workspace_impl(&sid, shared_ws.clone());
+        return result_json(crate::commands::workspace::load_workspace_config_by_path(
+            shared_ws,
+        ));
+    }
     result_json(get_workspace_config_impl(&sid))
 }
 
@@ -522,11 +572,20 @@ async fn h_switch_branch(Json(args): Json<Value>) -> Response {
 async fn h_get_branch_diff_stats(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let base_branch = get_param(&args, "base_branch");
+    if let Err(e) = crate::utils::validate_git_ref_name(&base_branch) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let test_branch = args
         .get("testBranch")
         .or_else(|| args.get("test_branch"))
         .and_then(|v| v.as_str())
-        .map(String::from);
+        .map(String::from)
+        .filter(|s| !s.is_empty());
+    if let Some(ref branch) = test_branch {
+        if let Err(e) = crate::utils::validate_git_ref_name(branch) {
+            return (StatusCode::BAD_REQUEST, e).into_response();
+        }
+    }
     let normalized = normalize_path(&path);
     let stats = git_ops::get_branch_diff_stats(
         std::path::Path::new(&normalized),
@@ -557,6 +616,9 @@ async fn h_get_file_diff(Json(args): Json<Value>) -> Response {
 async fn h_check_remote_branch_exists(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let branch_name = get_param(&args, "branch_name");
+    if let Err(e) = crate::utils::validate_git_ref_name(&branch_name) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let normalized = normalize_path(&path);
     result_json(git_ops::check_remote_branch_exists(
         std::path::Path::new(&normalized),
@@ -579,6 +641,9 @@ async fn h_fetch_project_remote(Json(args): Json<Value>) -> Response {
 async fn h_sync_with_base_branch(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let base_branch = get_param(&args, "base_branch");
+    if let Err(e) = crate::utils::validate_git_ref_name(&base_branch) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let normalized = normalize_path(&path);
     let result = tokio::task::spawn_blocking(move || {
         git_ops::sync_with_base_branch(std::path::Path::new(&normalized), &base_branch)
@@ -637,6 +702,9 @@ async fn h_pull_current_branch(Json(args): Json<Value>) -> Response {
 async fn h_merge_to_test_branch(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let test_branch = get_param(&args, "test_branch");
+    if let Err(e) = crate::utils::validate_git_ref_name(&test_branch) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let normalized = normalize_path(&path);
     let result = tokio::task::spawn_blocking(move || {
         git_ops::merge_to_test_branch(std::path::Path::new(&normalized), &test_branch)
@@ -650,6 +718,9 @@ async fn h_merge_to_test_branch(Json(args): Json<Value>) -> Response {
 async fn h_merge_to_base_branch(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let base_branch = get_param(&args, "base_branch");
+    if let Err(e) = crate::utils::validate_git_ref_name(&base_branch) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let normalized = normalize_path(&path);
     let result = tokio::task::spawn_blocking(move || {
         git_ops::merge_to_base_branch(std::path::Path::new(&normalized), &base_branch)
@@ -670,6 +741,9 @@ async fn h_cancel_git_operation(Json(args): Json<Value>) -> Response {
 async fn h_create_pull_request(Json(args): Json<Value>) -> Response {
     let path = args["path"].as_str().unwrap_or("").to_string();
     let base_branch = get_param(&args, "base_branch");
+    if let Err(e) = crate::utils::validate_git_ref_name(&base_branch) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
     let title = args["title"].as_str().unwrap_or("").to_string();
     let body = args["body"].as_str().unwrap_or("").to_string();
     let normalized = normalize_path(&path);
@@ -1102,21 +1176,110 @@ async fn h_pty_create(Json(args): Json<Value>) -> Response {
     )
 }
 
-async fn h_pty_write(Json(args): Json<Value>) -> Response {
+#[derive(Debug)]
+enum PtyScopeError {
+    Inactive,
+    Forbidden,
+    Other(String),
+}
+
+impl IntoResponse for PtyScopeError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Inactive => {
+                (StatusCode::SERVICE_UNAVAILABLE, "Sharing is not active").into_response()
+            }
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "PTY session is outside the shared workspace",
+            )
+                .into_response(),
+            Self::Other(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        }
+    }
+}
+
+fn ensure_remote_pty_allowed(
+    manager: &crate::pty_manager::PtyManager,
+    session_id: &str,
+    is_remote: bool,
+) -> Result<(), PtyScopeError> {
+    if !is_remote {
+        return Ok(());
+    }
+    let Some(shared_ws) = active_shared_workspace() else {
+        return Err(PtyScopeError::Inactive);
+    };
+    let allowed = manager
+        .session_cwd(session_id)
+        .is_some_and(|cwd| middleware::is_path_within_workspace(&cwd, &shared_ws));
+    if !allowed {
+        return Err(PtyScopeError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Run a closure that requires the PTY_MANAGER lock on a blocking thread, enforcing remote PTY
+/// workspace isolation before executing `f`.
+async fn with_scoped_pty_manager<T, F>(
+    session_id: String,
+    is_remote: bool,
+    f: F,
+) -> Result<T, PtyScopeError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut crate::pty_manager::PtyManager, &str) -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut manager = PTY_MANAGER
+            .lock()
+            .map_err(|e| PtyScopeError::Other(format!("Lock error: {}", e)))?;
+        ensure_remote_pty_allowed(&manager, &session_id, is_remote)?;
+        f(&mut manager, &session_id).map_err(PtyScopeError::Other)
+    })
+    .await
+    .unwrap_or_else(|e| Err(PtyScopeError::Other(format!("Task error: {}", e))))
+}
+
+async fn h_pty_write(
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let session_id = get_param(&args, "session_id");
     let data = get_param(&args, "data");
-    result_ok(with_pty_manager(move |m| m.write_to_session(&session_id, &data)).await)
+    match with_scoped_pty_manager(session_id, is_remote, move |m, id| {
+        m.write_to_session(id, &data)
+    })
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
-async fn h_pty_read(Json(args): Json<Value>) -> Response {
+async fn h_pty_read(
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let session_id = get_param(&args, "session_id");
     let client_id = get_param_opt(&args, "client_id");
-    result_json(
-        with_pty_manager(move |m| m.read_from_session(&session_id, client_id.as_deref())).await,
-    )
+    match with_scoped_pty_manager(session_id, is_remote, move |m, id| {
+        m.read_from_session(id, client_id.as_deref())
+    })
+    .await
+    {
+        Ok(output) => (StatusCode::OK, Json(json!(output))).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
-async fn h_pty_resize(Json(args): Json<Value>) -> Response {
+async fn h_pty_resize(
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let session_id = get_param(&args, "session_id");
     let cols = get_param_u64(&args, "cols", 80) as u16;
     let rows = get_param_u64(&args, "rows", 24) as u16;
@@ -1128,19 +1291,62 @@ async fn h_pty_resize(Json(args): Json<Value>) -> Response {
         cols,
         rows
     );
-    result_ok(with_pty_manager(move |m| m.resize_session(&session_id, cols, rows)).await)
+    match with_scoped_pty_manager(session_id, is_remote, move |m, id| {
+        m.resize_session(id, cols, rows)
+    })
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
-async fn h_pty_close(Json(args): Json<Value>) -> Response {
+async fn h_pty_close(
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let session_id = get_param(&args, "session_id");
-    result_ok(
-        with_pty_manager(move |m| m.close_session(&session_id, "h_pty_close: HTTP request")).await,
-    )
+    match with_scoped_pty_manager(session_id, is_remote, move |m, id| {
+        m.close_session(id, "h_pty_close: HTTP request")
+    })
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
-async fn h_pty_exists(Json(args): Json<Value>) -> Response {
+async fn h_pty_exists(
+    remote: Option<Extension<RequestRemoteFlag>>,
+    Json(args): Json<Value>,
+) -> Response {
+    let is_remote = remote.is_some_and(|Extension(flag)| flag.0);
     let session_id = get_param(&args, "session_id");
-    result_json(with_pty_manager(move |m| Ok(m.has_session(&session_id))).await)
+    let res = tokio::task::spawn_blocking(move || {
+        let manager = PTY_MANAGER
+            .lock()
+            .map_err(|e| PtyScopeError::Other(format!("Lock error: {}", e)))?;
+        if is_remote {
+            let Some(shared_ws) = active_shared_workspace() else {
+                return Err(PtyScopeError::Inactive);
+            };
+            if let Some(cwd) = manager.session_cwd(&session_id) {
+                if !middleware::is_path_within_workspace(&cwd, &shared_ws) {
+                    return Err(PtyScopeError::Forbidden);
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(manager.has_session(&session_id))
+    })
+    .await
+    .unwrap_or_else(|e| Err(PtyScopeError::Other(format!("Task error: {}", e))));
+    match res {
+        Ok(exists) => (StatusCode::OK, Json(json!(exists))).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 async fn h_pty_close_by_path(Json(args): Json<Value>) -> Response {
@@ -1163,11 +1369,7 @@ async fn h_auth_challenge(
     log::info!("[auth] Challenge requested from IP: {}", client_ip);
 
     // Rate limiting: max 5 attempts per 60 seconds per effective client IP
-    let rate_ok = AUTH_RATE_LIMITER
-        .lock()
-        .map(|mut limiter| limiter.check_and_record(&client_ip))
-        .unwrap_or(false);
-    if !rate_ok {
+    if !crate::state::check_auth_rate_limit(&client_ip) {
         log::warn!(
             "[auth] Rate limited: IP {} exceeded 5 attempts/60s",
             client_ip
@@ -1188,18 +1390,15 @@ async fn h_auth_challenge(
     }
 
     // Generate nonce
-    let nonce_hex = match NONCE_CACHE.lock() {
-        Ok(mut cache) => match cache.generate() {
-            Ok(n) => {
-                log::info!("[auth] Nonce generated successfully for IP: {}", client_ip);
-                n
-            }
-            Err(e) => {
-                log::error!("[auth] Failed to generate nonce: {}", e);
-                return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
-            }
-        },
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response(),
+    let nonce_hex = match crate::state::generate_auth_nonce() {
+        Ok(n) => {
+            log::info!("[auth] Nonce generated successfully for IP: {}", client_ip);
+            n
+        }
+        Err(e) => {
+            log::error!("[auth] Failed to generate nonce: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        }
     };
 
     Json(json!({
@@ -1222,8 +1421,17 @@ async fn h_auth_verify(
 ) -> Response {
     let (client_ip, is_forwarded) = extract_client_ip(&addr, &headers);
     log::info!("[auth] Verification attempt from IP: {}", client_ip);
+
+    if !crate::state::check_auth_rate_limit(&client_ip) {
+        log::warn!(
+            "[auth] Verify rate limited: IP {} exceeded 5 attempts/60s",
+            client_ip
+        );
+        return (StatusCode::TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试").into_response();
+    }
+
     // Consume nonce (one-time use)
-    let nonce_bytes = match NONCE_CACHE.lock() {
+    let nonce_bytes = match crate::state::NONCE_CACHE.lock() {
         Ok(mut cache) => match cache.consume(&req.nonce) {
             Some(n) => n,
             None => {
@@ -1612,8 +1820,104 @@ pub async fn h_list_vault_item_children(
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
+
+const MAX_GLOBAL_WS_CONNECTIONS: usize = 32;
+const MAX_WS_PER_CLIENT: usize = 8;
+const WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct WsConnCounts {
+    global: usize,
+    per_ip: HashMap<String, usize>,
+    per_session: HashMap<String, usize>,
+}
+
+struct WsConnectionTracker {
+    counts: Mutex<WsConnCounts>,
+    max_global: usize,
+    max_per_client: usize,
+}
+
+impl WsConnectionTracker {
+    fn new(max_global: usize, max_per_client: usize) -> Self {
+        Self {
+            counts: Mutex::new(WsConnCounts::default()),
+            max_global,
+            max_per_client,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip_key: &str, session_id: &str) -> Option<WsConnectionGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if counts.global >= self.max_global {
+            return None;
+        }
+        if ip_key != "proxy:unknown"
+            && counts.per_ip.get(ip_key).copied().unwrap_or(0) >= self.max_per_client
+        {
+            return None;
+        }
+        if counts.per_session.get(session_id).copied().unwrap_or(0) >= self.max_per_client {
+            return None;
+        }
+        counts.global += 1;
+        if ip_key != "proxy:unknown" {
+            *counts.per_ip.entry(ip_key.to_string()).or_insert(0) += 1;
+        }
+        *counts
+            .per_session
+            .entry(session_id.to_string())
+            .or_insert(0) += 1;
+        Some(WsConnectionGuard {
+            tracker: Arc::clone(self),
+            ip_key: ip_key.to_string(),
+            session_id: session_id.to_string(),
+        })
+    }
+}
+
+struct WsConnectionGuard {
+    tracker: Arc<WsConnectionTracker>,
+    ip_key: String,
+    session_id: String,
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        counts.global = counts.global.saturating_sub(1);
+        if self.ip_key != "proxy:unknown" {
+            if let Some(c) = counts.per_ip.get_mut(&self.ip_key) {
+                if *c <= 1 {
+                    counts.per_ip.remove(&self.ip_key);
+                } else {
+                    *c -= 1;
+                }
+            }
+        }
+        if let Some(c) = counts.per_session.get_mut(&self.session_id) {
+            if *c <= 1 {
+                counts.per_session.remove(&self.session_id);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
+
+static WS_CONN_TRACKER: LazyLock<Arc<WsConnectionTracker>> = LazyLock::new(|| {
+    Arc::new(WsConnectionTracker::new(
+        MAX_GLOBAL_WS_CONNECTIONS,
+        MAX_WS_PER_CLIENT,
+    ))
+});
 
 #[derive(Deserialize)]
 struct WsParams {
@@ -1634,7 +1938,7 @@ async fn h_ws_upgrade(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Query(params): Query<WsParams>,
 ) -> Response {
-    let remote = is_remote_request(&addr, &headers);
+    let is_remote = is_remote_request(&addr, &headers);
     match headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -1644,7 +1948,7 @@ async fn h_ws_upgrade(
                 return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
             }
         }
-        None if remote => {
+        None if is_remote => {
             return (StatusCode::FORBIDDEN, "Origin header required").into_response();
         }
         None => {}
@@ -1669,6 +1973,20 @@ async fn h_ws_upgrade(
         return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response();
     }
 
+    let (client_ip, _) = extract_client_ip(&addr, &headers);
+    let Some(ws_guard) = WS_CONN_TRACKER.try_acquire(&client_ip, &sid) else {
+        log::warn!(
+            "[ws] Concurrency limit reached for session {} from {}",
+            redact_session_id(&sid),
+            client_ip
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many WebSocket connections",
+        )
+            .into_response();
+    };
+
     // Mark WebSocket connected
     if let Ok(mut clients) = CONNECTED_CLIENTS.lock() {
         if let Some(client) = clients.get_mut(&sid) {
@@ -1676,19 +1994,26 @@ async fn h_ws_upgrade(
             client.last_active = chrono::Utc::now().to_rfc3339();
         }
     }
-    let (client_ip, _) = extract_client_ip(&addr, &headers);
     log::info!(
-        "WebSocket upgrade for session {} from {}",
+        "WebSocket upgrade for session {} from {} (remote={})",
         redact_session_id(&sid),
-        client_ip
+        client_ip,
+        is_remote
     );
 
-    ws.on_upgrade(move |socket| handle_ws(socket, sid))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, sid, is_remote, ws_guard))
 }
 
 // TODO(security): Consider per-session rate limiting for WebSocket messages
 // to prevent a single client from flooding the server with pty_write commands.
-async fn handle_ws(socket: WebSocket, session_id: String) {
+async fn handle_ws(
+    socket: WebSocket,
+    session_id: String,
+    is_remote: bool,
+    _ws_guard: WsConnectionGuard,
+) {
     let (ws_sender, mut ws_receiver) = socket.split();
     let ws_sender = Arc::new(TokioMutex::new(ws_sender));
 
@@ -1793,17 +2118,26 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     None => continue,
                 };
 
-                // Abort existing forwarder for this session if any
-                if let Some(handle) = pty_forwarders.remove(&pty_session_id) {
-                    handle.abort();
-                }
-
-                // Get replay buffer + broadcast receiver from PTY manager
+                // Abort existing forwarder for this session only after checking remote scope,
+                // then get replay buffer + broadcast receiver from PTY manager.
                 let subscription = {
                     let manager = match PTY_MANAGER.lock() {
                         Ok(m) => m,
                         Err(_) => continue,
                     };
+                    if let Err(err) =
+                        ensure_remote_pty_allowed(&manager, &pty_session_id, is_remote)
+                    {
+                        log::warn!(
+                            "[ws] Rejected remote pty_subscribe for '{}': {:?}",
+                            pty_session_id,
+                            err
+                        );
+                        continue;
+                    }
+                    if let Some(handle) = pty_forwarders.remove(&pty_session_id) {
+                        handle.abort();
+                    }
                     manager.subscribe_session(&pty_session_id)
                 };
 
@@ -1931,10 +2265,13 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     None => continue,
                 };
                 let _ = tokio::task::spawn_blocking(move || {
-                    PTY_MANAGER
+                    let manager = PTY_MANAGER
                         .lock()
-                        .map_err(|e| format!("Lock error: {}", e))
-                        .and_then(|m| m.write_to_session(&pty_session_id, &data))
+                        .map_err(|e| PtyScopeError::Other(format!("Lock error: {}", e)))?;
+                    ensure_remote_pty_allowed(&manager, &pty_session_id, is_remote)?;
+                    manager
+                        .write_to_session(&pty_session_id, &data)
+                        .map_err(PtyScopeError::Other)
                 })
                 .await;
             }
@@ -1955,10 +2292,13 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     rows
                 );
                 let _ = tokio::task::spawn_blocking(move || {
-                    PTY_MANAGER
+                    let manager = PTY_MANAGER
                         .lock()
-                        .map_err(|e| format!("Lock error: {}", e))
-                        .and_then(|m| m.resize_session(&pty_session_id, cols, rows))
+                        .map_err(|e| PtyScopeError::Other(format!("Lock error: {}", e)))?;
+                    ensure_remote_pty_allowed(&manager, &pty_session_id, is_remote)?;
+                    manager
+                        .resize_session(&pty_session_id, cols, rows)
+                        .map_err(PtyScopeError::Other)
                 })
                 .await;
             }
@@ -1967,6 +2307,21 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                 let workspace_path = match parsed["workspacePath"].as_str() {
                     Some(s) => s.to_string(),
                     None => continue,
+                };
+                let effective_ws = if is_remote {
+                    let Some(shared_ws) = active_shared_workspace() else {
+                        continue;
+                    };
+                    if !middleware::is_same_workspace(&workspace_path, &shared_ws) {
+                        log::warn!(
+                            "[ws] Rejected remote subscribe_locks for workspace '{}'",
+                            workspace_path
+                        );
+                        continue;
+                    }
+                    shared_ws
+                } else {
+                    workspace_path
                 };
 
                 // Abort existing lock forwarder if any
@@ -1979,7 +2334,13 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                 let initial_lock_msg = if let Ok(locks) = crate::WORKTREE_LOCKS.lock() {
                     let lock_snapshot: HashMap<String, String> = locks
                         .iter()
-                        .filter(|((wp, _), _)| *wp == workspace_path)
+                        .filter(|((wp, _), _)| {
+                            if is_remote {
+                                middleware::is_same_workspace(wp, &effective_ws)
+                            } else {
+                                *wp == effective_ws
+                            }
+                        })
                         .map(|((_, wt), label)| (wt.clone(), label.clone()))
                         .collect();
                     Some(
@@ -2000,14 +2361,22 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                 // Subscribe to lock broadcast
                 let mut rx = LOCK_BROADCAST.subscribe();
                 let sender = Arc::clone(&ws_sender);
-                let ws_path = workspace_path.clone();
+                let ws_path = effective_ws;
                 let handle = tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(json_str) => {
                                 // Parse the broadcast to check if it's for our workspace
                                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
-                                    if val["workspacePath"].as_str() == Some(&ws_path) {
+                                    let matches_ws =
+                                        val["workspacePath"].as_str().is_some_and(|p| {
+                                            if is_remote {
+                                                middleware::is_same_workspace(p, &ws_path)
+                                            } else {
+                                                p == ws_path
+                                            }
+                                        });
+                                    if matches_ws {
                                         let locks = &val["locks"];
                                         let msg = json!({
                                             "type": "lock_update",
@@ -2041,6 +2410,21 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     Some(s) => s.to_string(),
                     None => continue,
                 };
+                let effective_ws = if is_remote {
+                    let Some(shared_ws) = active_shared_workspace() else {
+                        continue;
+                    };
+                    if !middleware::is_same_workspace(&workspace_path, &shared_ws) {
+                        log::warn!(
+                            "[ws] Rejected remote subscribe_terminal_state for workspace '{}'",
+                            workspace_path
+                        );
+                        continue;
+                    }
+                    shared_ws
+                } else {
+                    workspace_path
+                };
 
                 // Abort existing terminal state forwarder if any
                 if let Some(handle) = terminal_state_forwarder.take() {
@@ -2049,14 +2433,24 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
 
                 // Send initial terminal state from cache
                 let initial_state = crate::TERMINAL_STATES.lock().ok().and_then(|states| {
-                    let key = (workspace_path.clone(), worktree_name.clone());
-                    states.get(&key).cloned()
+                    if is_remote {
+                        states
+                            .iter()
+                            .find(|((wp, wt), _)| {
+                                wt == &worktree_name
+                                    && middleware::is_same_workspace(wp, &effective_ws)
+                            })
+                            .map(|(_, state)| state.clone())
+                    } else {
+                        let key = (effective_ws.clone(), worktree_name.clone());
+                        states.get(&key).cloned()
+                    }
                 });
 
                 if let Some(state) = initial_state {
                     let msg = json!({
                         "type": "terminal_state_update",
-                        "workspacePath": &workspace_path,
+                        "workspacePath": &effective_ws,
                         "worktreeName": &worktree_name,
                         "activatedTerminals": state.activated_terminals,
                         "activeTerminalTab": state.active_terminal_tab,
@@ -2070,7 +2464,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                 // Subscribe to terminal state broadcast
                 let mut rx = TERMINAL_STATE_BROADCAST.subscribe();
                 let sender = Arc::clone(&ws_sender);
-                let ws_path = workspace_path.clone();
+                let ws_path = effective_ws;
                 let wt_name = worktree_name.clone();
                 let handle = tokio::spawn(async move {
                     loop {
@@ -2078,8 +2472,15 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                             Ok(json_str) => {
                                 // Parse the broadcast to check if it's for our workspace/worktree
                                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
-                                    if val["workspacePath"].as_str() == Some(&ws_path)
-                                        && val["worktreeName"].as_str() == Some(&wt_name)
+                                    let matches_ws =
+                                        val["workspacePath"].as_str().is_some_and(|p| {
+                                            if is_remote {
+                                                middleware::is_same_workspace(p, &ws_path)
+                                            } else {
+                                                p == ws_path
+                                            }
+                                        });
+                                    if matches_ws && val["worktreeName"].as_str() == Some(&wt_name)
                                     {
                                         let msg = json!({
                                             "type": "terminal_state_update",
@@ -2119,6 +2520,21 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     Some(s) => s.to_string(),
                     None => continue,
                 };
+                let effective_ws = if is_remote {
+                    let Some(shared_ws) = active_shared_workspace() else {
+                        continue;
+                    };
+                    if !middleware::is_same_workspace(&workspace_path, &shared_ws) {
+                        log::warn!(
+                            "[ws] Rejected remote broadcast_terminal_state for workspace '{}'",
+                            workspace_path
+                        );
+                        continue;
+                    }
+                    shared_ws
+                } else {
+                    workspace_path
+                };
                 let worktree_name = match parsed["worktreeName"].as_str() {
                     Some(s) => s.to_string(),
                     None => continue,
@@ -2139,7 +2555,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
 
                 // Update cache with client_id and session_id
                 if let Ok(mut states) = crate::TERMINAL_STATES.lock() {
-                    let key = (workspace_path.clone(), worktree_name.clone());
+                    let key = (effective_ws.clone(), worktree_name.clone());
                     states.insert(
                         key,
                         crate::TerminalState {
@@ -2154,7 +2570,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
 
                 // Broadcast to all connected clients with clientId
                 let broadcast_msg = json!({
-                    "workspacePath": workspace_path,
+                    "workspacePath": effective_ws,
                     "worktreeName": worktree_name,
                     "activatedTerminals": activated_terminals,
                     "activeTerminalTab": active_terminal_tab,
@@ -2171,7 +2587,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
                     let _ = app_handle.emit(
                         "terminal-state-update",
                         json!({
-                            "workspacePath": workspace_path,
+                            "workspacePath": effective_ws,
                             "worktreeName": worktree_name,
                             "activatedTerminals": activated_terminals,
                             "activeTerminalTab": active_terminal_tab,
@@ -2409,9 +2825,17 @@ async fn h_install_mcp_client(Json(payload): Json<serde_json::Value>) -> Respons
 }
 
 async fn h_request_mcp_confirm(Json(payload): Json<serde_json::Value>) -> Response {
-    let action = payload["action"].as_str().unwrap_or("").to_string();
-    let summary = payload["summary"].as_str().unwrap_or("").to_string();
-    match crate::commands::mcp::request_mcp_confirm_token(action, summary).await {
+    let intent: crate::commands::mcp::McpConfirmIntent = match serde_json::from_value(payload) {
+        Ok(i) => i,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid confirm intent: {}", error),
+            )
+                .into_response();
+        }
+    };
+    match crate::commands::mcp::request_mcp_confirm_intent(intent).await {
         Ok(token) => (
             StatusCode::OK,
             Json(serde_json::json!({ "approval_token": token })),
@@ -2434,11 +2858,7 @@ async fn confirmed_worktree_action(
     summary: String,
     run: impl FnOnce(&str, String) -> Result<(), String>,
 ) -> Response {
-    let token = headers
-        .get("x-wtm-mcp-approval")
-        .and_then(|value| value.to_str().ok());
-    if let Err(error) =
-        crate::commands::mcp::ensure_mcp_confirmed(token, action.to_string(), summary).await
+    if let Err(error) = crate::commands::mcp::request_mcp_confirm(action.to_string(), summary).await
     {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -3241,15 +3661,110 @@ pub fn create_router(cert_pem: Option<String>) -> Router {
         .layer(axum::middleware::from_fn(remote_workspace_scope_middleware))
         .layer(axum::middleware::from_fn(auth_middleware))
         .layer(axum::middleware::from_fn(localhost_only_middleware))
-        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .fallback_service(serve_dir)
         .layer(axum::middleware::from_fn(no_cache_html_middleware))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(cors)
 }
 // ---------------------------------------------------------------------------
 // Server startup
 // ---------------------------------------------------------------------------
+
+const MAX_ACTIVE_TCP_CONNECTIONS: usize = 128;
+const MAX_ACTIVE_TCP_PER_IP: usize = 32;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct IpConnectionTracker {
+    counts: Mutex<HashMap<std::net::IpAddr, usize>>,
+    max_per_ip: usize,
+}
+
+impl IpConnectionTracker {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            max_per_ip,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<IpConnectionGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        let current = counts.get(&ip).copied().unwrap_or(0);
+        if current >= self.max_per_ip {
+            return None;
+        }
+        counts.insert(ip, current + 1);
+        Some(IpConnectionGuard {
+            tracker: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct IpConnectionGuard {
+    tracker: Arc<IpConnectionTracker>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            if *count <= 1 {
+                counts.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+async fn serve_http1_connection<S>(
+    stream: S,
+    app: Router,
+    remote_addr: SocketAddr,
+    mut conn_shutdown: tokio::sync::watch::Receiver<bool>,
+    proto_label: &str,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let service =
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(remote_addr));
+            let mut app = app.clone();
+            async move {
+                use tower::Service;
+                app.call(req).await
+            }
+        });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+        .keep_alive(true)
+        .serve_connection(io, service)
+        .with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        res = &mut conn => {
+            if let Err(e) = res {
+                let msg = e.to_string();
+                if !msg.contains("connection closed") && !msg.contains("reset") {
+                    log::warn!("{} connection error from {}: {}", proto_label, remote_addr, e);
+                }
+            }
+        }
+        _ = conn_shutdown.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut conn).await;
+        }
+    }
+}
 
 /// Start the server with graceful shutdown support.
 ///
@@ -3272,6 +3787,9 @@ pub async fn start_server(
             return;
         }
     };
+
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_TCP_CONNECTIONS));
+    let ip_tracker = Arc::new(IpConnectionTracker::new(MAX_ACTIVE_TCP_PER_IP));
 
     match tls_certs {
         Some(certs) => {
@@ -3318,7 +3836,6 @@ pub async fn start_server(
             tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
-            let conn_limit = Arc::new(tokio::sync::Semaphore::new(128));
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -3338,54 +3855,29 @@ pub async fn start_server(
                             log::warn!("[http-server] Connection limit reached, dropping {}", remote_addr);
                             continue;
                         };
+                        let Some(ip_guard) = ip_tracker.try_acquire(remote_addr.ip()) else {
+                            log::warn!("[http-server] Per-IP connection limit reached, dropping {}", remote_addr);
+                            continue;
+                        };
 
                         let app = app.clone();
-                        let mut conn_shutdown = shutdown_rx.clone();
+                        let conn_shutdown = shutdown_rx.clone();
 
                         if remote_addr.ip().is_loopback() {
                             // Localhost → plain HTTP/1.1 (with WebSocket upgrade support)
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let io = hyper_util::rt::TokioIo::new(tcp_stream);
-                                let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                    req.extensions_mut().insert(ConnectInfo(remote_addr));
-                                    let mut app = app.clone();
-                                    async move {
-                                        use tower::Service;
-                                        app.call(req).await
-                                    }
-                                });
-                                let conn = hyper::server::conn::http1::Builder::new()
-                                    .keep_alive(true)
-                                    .serve_connection(io, service)
-                                    .with_upgrades();
-                                tokio::pin!(conn);
-                                tokio::select! {
-                                    res = &mut conn => {
-                                        if let Err(e) = res {
-                                            let msg = e.to_string();
-                                            if !msg.contains("connection closed") && !msg.contains("reset") {
-                                                log::warn!("HTTP connection error from {}: {}", remote_addr, e);
-                                            }
-                                        }
-                                    }
-                                    _ = conn_shutdown.changed() => {
-                                        conn.as_mut().graceful_shutdown();
-                                        let _ = tokio::time::timeout(
-                                            std::time::Duration::from_secs(2),
-                                            &mut conn,
-                                        )
-                                        .await;
-                                    }
-                                }
+                                let _ip_guard = ip_guard;
+                                serve_http1_connection(tcp_stream, app, remote_addr, conn_shutdown, "HTTP").await;
                             });
                         } else {
                             // LAN → HTTPS (TLS 1.2/1.3) with handshake timeout + shutdown abort
                             let acceptor = tls_acceptor.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
+                                let _ip_guard = ip_guard;
                                 let tls_stream = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
+                                    Duration::from_secs(10),
                                     acceptor.accept(tcp_stream),
                                 )
                                 .await
@@ -3400,38 +3892,7 @@ pub async fn start_server(
                                         return;
                                     }
                                 };
-                                let io = hyper_util::rt::TokioIo::new(tls_stream);
-                                let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                    req.extensions_mut().insert(ConnectInfo(remote_addr));
-                                    let mut app = app.clone();
-                                    async move {
-                                        use tower::Service;
-                                        app.call(req).await
-                                    }
-                                });
-                                let conn = hyper::server::conn::http1::Builder::new()
-                                    .keep_alive(true)
-                                    .serve_connection(io, service)
-                                    .with_upgrades();
-                                tokio::pin!(conn);
-                                tokio::select! {
-                                    res = &mut conn => {
-                                        if let Err(e) = res {
-                                            let msg = e.to_string();
-                                            if !msg.contains("connection closed") && !msg.contains("reset") {
-                                                log::warn!("HTTPS connection error from {}: {}", remote_addr, e);
-                                            }
-                                        }
-                                    }
-                                    _ = conn_shutdown.changed() => {
-                                        conn.as_mut().graceful_shutdown();
-                                        let _ = tokio::time::timeout(
-                                            std::time::Duration::from_secs(2),
-                                            &mut conn,
-                                        )
-                                        .await;
-                                    }
-                                }
+                                serve_http1_connection(tls_stream, app, remote_addr, conn_shutdown, "HTTPS").await;
                             });
                         }
                     }
@@ -3442,30 +3903,71 @@ pub async fn start_server(
             log::info!("[http-server] HTTP server listening on http://{}", addr);
             let app = create_router(None);
 
-            if let Err(e) = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.changed().await;
-                log::info!("[http-server] HTTP server shutting down");
-            })
-            .await
-            {
-                log::error!("[http-server] HTTP server error: {}", e);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        log::info!("[http-server] HTTP server shutting down");
+                        break;
+                    }
+                    result = listener.accept() => {
+                        let (tcp_stream, remote_addr) = match result {
+                            Ok(v) => v,
+                            Err(e) => {
+                                log::warn!("TCP accept error: {}", e);
+                                continue;
+                            }
+                        };
+
+                        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                            log::warn!("[http-server] Connection limit reached, dropping {}", remote_addr);
+                            continue;
+                        };
+                        let Some(ip_guard) = ip_tracker.try_acquire(remote_addr.ip()) else {
+                            log::warn!("[http-server] Per-IP connection limit reached, dropping {}", remote_addr);
+                            continue;
+                        };
+
+                        let app = app.clone();
+                        let conn_shutdown = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ip_guard = ip_guard;
+                            serve_http1_connection(tcp_stream, app, remote_addr, conn_shutdown, "HTTP").await;
+                        });
+                    }
+                }
             }
         }
     }
 }
 
 // MCP config management
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpConfig {
     pub version: String,
     pub http_port: u16,
     pub installed_at: String,
     pub capability_level: String,
+    #[serde(default)]
+    pub auth_token: String,
 }
+
+pub fn generate_mcp_auth_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    if rng.fill(&mut bytes).is_ok() {
+        hex::encode(bytes)
+    } else {
+        // Fallback: combine two UUIDv4 values (also CSPRNG-backed) so token generation never fails.
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    }
+}
+
 pub fn get_mcp_config_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -3488,12 +3990,16 @@ pub fn load_mcp_config() -> Option<McpConfig> {
 }
 
 pub fn save_mcp_config(config: &McpConfig) -> Result<(), String> {
+    let mut to_save = config.clone();
+    if to_save.auth_token.trim().is_empty() {
+        to_save.auth_token = generate_mcp_auth_token();
+    }
     let path = get_mcp_config_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         crate::config::set_owner_only_permissions(parent, true);
     }
-    let content = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let content = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
     std::fs::write(&path, content).map_err(|e| e.to_string())?;
     crate::config::set_owner_only_permissions(&path, false);
     Ok(())
@@ -3528,6 +4034,7 @@ pub async fn set_mcp_listening_port(port: u16) -> Result<(), String> {
         http_port: port,
         installed_at: chrono::Utc::now().to_rfc3339(),
         capability_level: "read".to_string(),
+        auth_token: generate_mcp_auth_token(),
     });
     config.http_port = port;
     config.capability_level = crate::commands::mcp::normalize_capability(&config.capability_level)
@@ -3604,16 +4111,23 @@ fn report_port_unavailable(port: u16, message: &str) {
 /// This runs as a background task.
 pub async fn start_mcp_server(port: u16) -> Result<(), String> {
     let (listener, bound) = bind_mcp_listener(port).await?;
-    let capability_level = load_mcp_config()
+    let existing = load_mcp_config();
+    let capability_level = existing
+        .as_ref()
         .and_then(|config| crate::commands::mcp::normalize_capability(&config.capability_level))
         .unwrap_or("read")
         .to_string();
+    let auth_token = existing
+        .map(|config| config.auth_token)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(generate_mcp_auth_token);
     if bound >= 1024 {
         save_mcp_config(&McpConfig {
             version: env!("CARGO_PKG_VERSION").to_string(),
             http_port: bound,
             installed_at: chrono::Utc::now().to_rfc3339(),
             capability_level,
+            auth_token,
         })?;
         crate::state::MCP_ACTIVE_PORT.store(bound, Ordering::Relaxed);
         if let Err(error) = crate::commands::mcp::sync_installed_client_configs() {
@@ -3665,6 +4179,7 @@ mod additional_tests {
             http_port: 42_819,
             installed_at: "2026-06-11T00:00:00+00:00".to_string(),
             capability_level: "advanced".to_string(),
+            auth_token: "test-token".to_string(),
         };
         let encoded = serde_json::to_string(&config).unwrap();
         let decoded: McpConfig = serde_json::from_str(&encoded).unwrap();
@@ -3673,6 +4188,7 @@ mod additional_tests {
         assert_eq!(decoded.http_port, 42_819);
         assert_eq!(decoded.installed_at, "2026-06-11T00:00:00+00:00");
         assert_eq!(decoded.capability_level, "advanced");
+        assert_eq!(decoded.auth_token, "test-token");
     }
 
     #[serial]
@@ -3769,7 +4285,7 @@ mod additional_tests {
 #[cfg(test)]
 mod http_server_coverage_tests {
     use super::*;
-    use crate::AUTHENTICATED_SESSIONS;
+    use crate::{AUTHENTICATED_SESSIONS, AUTH_RATE_LIMITER};
     use axum::body::{to_bytes, Body};
     use axum::http::{header, HeaderMap, Method, Request, StatusCode};
     use axum::response::Response;
@@ -4275,6 +4791,7 @@ mod http_server_coverage_tests {
         assert_eq!(
             h_set_window_workspace(
                 headers.clone(),
+                None,
                 Json(json!({"workspacePath": workspace_path}))
             )
             .await
@@ -4287,7 +4804,8 @@ mod http_server_coverage_tests {
         assert_eq!(current["path"], workspace_path);
         assert_eq!(current["name"], "Coverage Workspace");
 
-        let (status, body) = json_response(h_get_workspace_config(headers.clone()).await).await;
+        let (status, body) =
+            json_response(h_get_workspace_config(headers.clone(), None).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["name"], "Coverage Workspace");
 
@@ -4479,8 +4997,10 @@ mod http_server_coverage_tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
 
-        let (status, stats) =
-            json_response(h_get_branch_diff_stats(Json(json!({"path": path}))).await).await;
+        let (status, stats) = json_response(
+            h_get_branch_diff_stats(Json(json!({"path": path, "baseBranch": "main"}))).await,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert!(stats.is_object());
 
@@ -4493,27 +5013,28 @@ mod http_server_coverage_tests {
         assert_eq!(diff["is_new"], true);
 
         assert_eq!(
-            h_pty_write(Json(json!({"sessionId": "missing", "data": "x"})))
+            h_pty_write(None, Json(json!({"sessionId": "missing", "data": "x"})))
                 .await
                 .status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            h_pty_resize(Json(
-                json!({"sessionId": "missing", "cols": 90, "rows": 25})
-            ))
+            h_pty_resize(
+                None,
+                Json(json!({"sessionId": "missing", "cols": 90, "rows": 25}))
+            )
             .await
             .status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            h_pty_close(Json(json!({"sessionId": "missing"})))
+            h_pty_close(None, Json(json!({"sessionId": "missing"})))
                 .await
                 .status(),
             StatusCode::NO_CONTENT
         );
         let (status, exists) =
-            json_response(h_pty_exists(Json(json!({"sessionId": "missing"}))).await).await;
+            json_response(h_pty_exists(None, Json(json!({"sessionId": "missing"}))).await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(exists, json!(false));
 
@@ -5597,15 +6118,18 @@ mod http_server_coverage_tests {
             http_port: 49152,
             installed_at: "2026-06-11T00:00:00Z".to_string(),
             capability_level: "details".to_string(),
+            auth_token: String::new(),
         };
         save_mcp_config(&mcp).unwrap();
         assert!(guard.mcp_config_path().exists());
         let loaded = load_mcp_config().unwrap();
         assert_eq!(loaded.http_port, 49152);
         assert_eq!(loaded.capability_level, "details");
+        assert!(!loaded.auth_token.is_empty());
         let (status, mcp_body) = json_response(routing::h_mcp_config().await).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(mcp_body["version"], "1.2.3");
+        assert!(mcp_body.get("auth_token").is_none());
         let (status, capability) = json_response(
             routing::h_set_mcp_capability(Json(json!({"capability_level": "advanced"}))).await,
         )
@@ -5848,13 +6372,15 @@ mod http_server_coverage_tests {
                 "h_pty_create should be idempotent for the same shell"
             );
             let (status, exists) =
-                json_response(h_pty_exists(Json(json!({"sessionId": pty_session}))).await).await;
+                json_response(h_pty_exists(None, Json(json!({"sessionId": pty_session}))).await)
+                    .await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(exists, json!(true));
             let (status, output) = json_response(
-                h_pty_read(Json(
-                    json!({"sessionId": pty_session, "clientId": "reader"}),
-                ))
+                h_pty_read(
+                    None,
+                    Json(json!({"sessionId": pty_session, "clientId": "reader"})),
+                )
                 .await,
             )
             .await;
@@ -6094,6 +6620,7 @@ mod http_server_coverage_tests {
             http_port: 49200,
             installed_at: "2026-06-11T00:00:00Z".to_string(),
             capability_level: "core".to_string(),
+            auth_token: "test-token".to_string(),
         };
         assert!(save_mcp_config(&config).is_err());
     }
@@ -6285,14 +6812,27 @@ mod http_server_coverage_tests {
     #[tokio::test]
     async fn mcp_router_blocks_dns_rebinding_csrf_non_mcp_routes_and_confirms_create_delete() {
         let _serial = lock_coverage_tests();
-        let _guard = TempConfigRootGuard::new(crate::types::GlobalConfig::default());
+        let guard = TempConfigRootGuard::new(crate::types::GlobalConfig::default());
+        let mcp_token = "test-mcp-secret-token";
         save_mcp_config(&McpConfig {
             version: "0.1.2".to_string(),
             http_port: 42819,
             installed_at: "2026-11-25T00:00:00Z".to_string(),
             capability_level: "read".to_string(),
+            auth_token: mcp_token.to_string(),
         })
         .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(guard.mcp_config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
 
         let router = mcp::build_mcp_router();
 
@@ -6304,6 +6844,7 @@ mod http_server_coverage_tests {
                     .method(Method::POST)
                     .uri("/api/mcp/config")
                     .header(header::HOST, "evil.example:42819")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -6321,6 +6862,7 @@ mod http_server_coverage_tests {
                     .uri("/api/mcp/config")
                     .header(header::HOST, "127.0.0.1:42819")
                     .header(header::ORIGIN, "https://evil.example")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -6337,6 +6879,7 @@ mod http_server_coverage_tests {
                     .method(Method::POST)
                     .uri("/api/mcp/config")
                     .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "text/plain")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -6345,7 +6888,25 @@ mod http_server_coverage_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-        // 4. Read/query endpoints work directly without any auth token
+        // 3b. Missing or wrong X-Mcp-Token rejected (401)
+        for bad_token in [None, Some(""), Some("wrong-token")] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/mcp/config")
+                .header(header::HOST, "127.0.0.1:42819")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(tok) = bad_token {
+                req = req.header("x-mcp-token", tok);
+            }
+            let resp = router
+                .clone()
+                .oneshot(req.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 4. Read/query endpoints work with valid X-Mcp-Token and never expose auth_token
         let resp = router
             .clone()
             .oneshot(
@@ -6353,6 +6914,7 @@ mod http_server_coverage_tests {
                     .method(Method::POST)
                     .uri("/api/mcp/config")
                     .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -6362,6 +6924,110 @@ mod http_server_coverage_tests {
         let (status, body) = json_response(resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["http_port"], 42819);
+        assert!(body.get("auth_token").is_none());
+
+        // 4b. When capability_level is "read", ALL mutating routes MUST return 403 Forbidden
+        let mutating_cases = [
+            (
+                "/api/create_workspace",
+                json!({"name": "demo", "path": "/tmp/wm-mcp-unconfirmed-ws"}).to_string(),
+            ),
+            (
+                "/api/remove_workspace",
+                json!({"path": "/tmp/wm-mcp-unconfirmed-ws"}).to_string(),
+            ),
+            (
+                "/api/create_worktree",
+                json!({"name": "feat-unconfirmed", "projects": []}).to_string(),
+            ),
+            (
+                "/api/mcp/archive_worktree",
+                json!({"name": "feat-unconfirmed"}).to_string(),
+            ),
+            (
+                "/api/mcp/restore_worktree",
+                json!({"name": "feat-unconfirmed"}).to_string(),
+            ),
+            (
+                "/api/mcp/delete_archived_worktree",
+                json!({"name": "feat-unconfirmed"}).to_string(),
+            ),
+            (
+                "/api/deploy_to_main",
+                json!({"worktree_name": "feat-unconfirmed"}).to_string(),
+            ),
+            (
+                "/api/merge_to_base_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "base_branch": "uat"}).to_string(),
+            ),
+            (
+                "/api/switch_workspace",
+                json!({"path": "/tmp/wm-mcp-nonexistent-ws"}).to_string(),
+            ),
+            (
+                "/api/commit_all",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "message": "test"}).to_string(),
+            ),
+            (
+                "/api/push_to_remote",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/switch_branch",
+                json!({"request": {"project_path": "/tmp/wm-mcp-nonexistent-repo", "branch": "feat"}}).to_string(),
+            ),
+            (
+                "/api/fetch_project_remote",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/pull_current_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo"}).to_string(),
+            ),
+            (
+                "/api/sync_with_base_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "base_branch": "uat"}).to_string(),
+            ),
+            (
+                "/api/merge_to_test_branch",
+                json!({"path": "/tmp/wm-mcp-nonexistent-repo", "test_branch": "test"}).to_string(),
+            ),
+            (
+                "/api/mcp/request_confirm",
+                json!({"intent": "commit_and_push", "project_path": "/tmp/wm-mcp-nonexistent-repo", "message": "test"}).to_string(),
+            ),
+        ];
+        for (uri, payload) in &mutating_cases {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(*uri)
+                        .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{uri} must return 403 Forbidden when capability_level=read"
+            );
+        }
+
+        // Switch capability_level to "operate" to test confirmation flows & validation
+        save_mcp_config(&McpConfig {
+            version: "0.1.2".to_string(),
+            http_port: 42819,
+            installed_at: "2026-11-25T00:00:00Z".to_string(),
+            capability_level: "operate".to_string(),
+            auth_token: mcp_token.to_string(),
+        })
+        .unwrap();
 
         // 5. Create/delete/deploy/UAT-or-base merge endpoints require desktop confirmation
         //    (fail closed when desktop UI absent)
@@ -6439,6 +7105,7 @@ mod http_server_coverage_tests {
                         .method(Method::POST)
                         .uri(uri)
                         .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(payload))
                         .unwrap(),
@@ -6452,6 +7119,25 @@ mod http_server_coverage_tests {
             )
             .await;
         }
+
+        // 5a. Arbitrary { action, summary } on /api/mcp/request_confirm is rejected (400)
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/mcp/request_confirm")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"action": "Fake", "summary": "Fake"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // 5b-2. Real repo checked out on `test`: merge_to_base_branch("uat") must be rejected
         //       as a protected source branch BEFORE triggering desktop confirmation,
@@ -6474,6 +7160,7 @@ mod http_server_coverage_tests {
                     .method(Method::POST)
                     .uri("/api/merge_to_base_branch")
                     .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({"path": test_repo_path, "base_branch": "uat"}).to_string(),
@@ -6491,6 +7178,7 @@ mod http_server_coverage_tests {
                     .method(Method::POST)
                     .uri("/api/merge_to_test_branch")
                     .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({"path": test_repo_path, "test_branch": "test"}).to_string(),
@@ -6513,6 +7201,7 @@ mod http_server_coverage_tests {
                         .method(Method::POST)
                         .uri("/api/switch_branch")
                         .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(payload.to_string()))
                         .unwrap(),
@@ -6547,6 +7236,7 @@ mod http_server_coverage_tests {
                         .method(Method::POST)
                         .uri(dangerous)
                         .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -6727,6 +7417,901 @@ mod http_server_coverage_tests {
             }
         }
         assert!(!validate_and_touch_session(sid));
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn remote_bypass_fixes_reject_malformed_empty_nonstring_paths_and_admin_workspace_routes()
+    {
+        let _serial = lock_coverage_tests();
+        let _guard = GlobalStateGuard::new();
+        let _config_root = TempConfigRootGuard::new(crate::types::GlobalConfig::default());
+        let temp = TempDir::new().unwrap();
+        let shared_ws = temp.path().join("shared-ws");
+        let other_ws = temp.path().join("other-ws");
+        std::fs::create_dir_all(&shared_ws).unwrap();
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let shared_str = shared_ws.to_string_lossy().to_string();
+        let other_str = other_ws.to_string_lossy().to_string();
+
+        crate::save_workspace_config_internal(
+            &shared_str,
+            &crate::WorkspaceConfig {
+                name: "Shared".to_string(),
+                ..crate::WorkspaceConfig::default()
+            },
+        )
+        .unwrap();
+        crate::save_workspace_config_internal(
+            &other_str,
+            &crate::WorkspaceConfig {
+                name: "Other".to_string(),
+                ..crate::WorkspaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut global = crate::types::GlobalConfig::default();
+        global.workspaces.push(crate::types::WorkspaceRef {
+            name: "Shared".to_string(),
+            path: shared_str.clone(),
+        });
+        global.workspaces.push(crate::types::WorkspaceRef {
+            name: "Other".to_string(),
+            path: other_str.clone(),
+        });
+        global.current_workspace = Some(other_str.clone());
+        cache_global_config(global);
+
+        {
+            let mut share = SHARE_STATE.lock().unwrap();
+            share.active = true;
+            share.port = 54321;
+            share.auth_key = Some(b"secret-key".to_vec());
+            share.workspace_path = Some(shared_str.clone());
+        }
+        crate::state::register_authenticated_session("remote-c01");
+        let remote_addr = SocketAddr::from(([192, 168, 1, 77], 41000));
+
+        // 1. Removed routes must return 403 for remote callers
+        for removed in [
+            "/api/save_workspace_config",
+            "/api/get_opened_workspaces",
+            "/api/open_workspace_window",
+            "/api/unregister_window",
+        ] {
+            let resp = request_with_addr(
+                remote_addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(removed)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", "remote-c01")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{removed} must be 403"
+            );
+        }
+
+        // 2. Malformed non-empty JSON returns 400
+        let malformed = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/list_worktrees")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-c01")
+                .body(Body::from("{bad-json"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Empty/whitespace/non-string paths rejected with 403
+        for payload in [
+            json!({"path": ""}),
+            json!({"path": "   "}),
+            json!({"path": 123}),
+            json!({"path": null}),
+            json!({"request": {"project_path": ""}}),
+            json!({"request": {"path": 42}}),
+            json!({"projectPaths": [""]}),
+            json!({"project_paths": [123]}),
+            json!({"projectPaths": "not-an-array"}),
+            json!({"workspacePath": ""}),
+            json!({"workspace_path": 99}),
+        ] {
+            let resp = request_with_addr(
+                remote_addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/list_worktrees")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", "remote-c01")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "payload {payload} must be 403"
+            );
+        }
+
+        // 4. pty_create requires cwd within shared_ws; pty_close_by_path requires non-empty pathPrefix within shared_ws
+        for payload in [
+            json!({"sessionId": "s1"}),
+            json!({"sessionId": "s1", "cwd": ""}),
+        ] {
+            let resp = request_with_addr(
+                remote_addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/pty_create")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", "remote-c01")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        for payload in [
+            json!({}),
+            json!({"pathPrefix": ""}),
+            json!({"path_prefix": "/"}),
+        ] {
+            let resp = request_with_addr(
+                remote_addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/pty_close_by_path")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", "remote-c01")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 5. set_window_workspace allows null (bootstraps to shared_ws) and rejects subdir or other workspace
+        let null_bind = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/set_window_workspace")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-c01")
+                .body(Body::from(json!({"workspacePath": null}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(null_bind.status(), StatusCode::NO_CONTENT);
+
+        let subdir = shared_ws.join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let subdir_bind = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/set_window_workspace")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-c01")
+                .body(Body::from(
+                    json!({"workspacePath": subdir.to_string_lossy()}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(subdir_bind.status(), StatusCode::FORBIDDEN);
+
+        // Even if WINDOW_WORKSPACES was poisoned to other_str, remote get_workspace_config returns shared_ws config
+        crate::WINDOW_WORKSPACES
+            .lock()
+            .unwrap()
+            .insert("remote-c01".to_string(), other_str.clone());
+        let cfg_resp = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/get_workspace_config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-c01")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        let (status, cfg_json) = json_response(cfg_resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cfg_json["name"], "Shared");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[serial]
+    #[tokio::test]
+    async fn remote_http_and_ws_isolate_pty_locks_and_terminal_state_to_shared_workspace() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let _serial = lock_coverage_tests();
+        let _guard = GlobalStateGuard::new();
+        let temp = TempDir::new().unwrap();
+        let shared_ws = temp.path().join("shared-ws");
+        let other_ws = temp.path().join("other-ws");
+        std::fs::create_dir_all(&shared_ws).unwrap();
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let shared_str = shared_ws.to_string_lossy().to_string();
+        let other_str = other_ws.to_string_lossy().to_string();
+
+        {
+            let mut share = SHARE_STATE.lock().unwrap();
+            share.active = true;
+            share.port = 54321;
+            share.auth_key = Some(b"secret-key".to_vec());
+            share.workspace_path = Some(shared_str.clone());
+        }
+        crate::state::register_authenticated_session("remote-pty-sess");
+
+        let other_pty_id = format!("other-pty-{}", std::process::id());
+        let shared_pty_id = format!("shared-pty-{}", std::process::id());
+        {
+            let mut mgr = PTY_MANAGER.lock().unwrap();
+            mgr.create_session(&other_pty_id, &other_str, 80, 24, Some("/bin/sh"))
+                .unwrap();
+            mgr.create_session(&shared_pty_id, &shared_str, 80, 24, Some("/bin/sh"))
+                .unwrap();
+        }
+
+        let remote_addr = SocketAddr::from(([192, 168, 1, 78], 41001));
+        for (uri, payload) in [
+            ("/api/pty_read", json!({"sessionId": other_pty_id})),
+            (
+                "/api/pty_write",
+                json!({"sessionId": other_pty_id, "data": "ls\n"}),
+            ),
+            (
+                "/api/pty_resize",
+                json!({"sessionId": other_pty_id, "cols": 100, "rows": 30}),
+            ),
+            ("/api/pty_close", json!({"sessionId": other_pty_id})),
+            ("/api/pty_exists", json!({"sessionId": other_pty_id})),
+        ] {
+            let resp = request_with_addr(
+                remote_addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-session-id", "remote-pty-sess")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{uri} on other workspace PTY must return 403"
+            );
+        }
+
+        // Non-existent session on /api/pty_exists still returns false so Terminal.tsx can create it
+        let missing_exists = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/pty_exists")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-pty-sess")
+                .body(Body::from(
+                    json!({"sessionId": "nonexistent-pty"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        let (status, exists_val) = json_response(missing_exists).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(exists_val, json!(false));
+
+        // Shared PTY works normally for remote caller
+        let shared_exists = request_with_addr(
+            remote_addr,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/pty_exists")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-session-id", "remote-pty-sess")
+                .body(Body::from(json!({"sessionId": shared_pty_id}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            json_response(shared_exists).await,
+            (StatusCode::OK, json!(true))
+        );
+
+        // Remote WS client isolation for pty_subscribe, pty_write, pty_resize, subscribe_locks,
+        // subscribe_terminal_state, broadcast_terminal_state
+        crate::WORKTREE_LOCKS.lock().unwrap().insert(
+            (other_str.clone(), "secret-wt".to_string()),
+            "desktop".to_string(),
+        );
+        crate::TERMINAL_STATES.lock().unwrap().insert(
+            (other_str.clone(), "secret-wt".to_string()),
+            crate::TerminalState {
+                activated_terminals: vec!["secret".to_string()],
+                active_terminal_tab: Some("secret".to_string()),
+                terminal_visible: true,
+                client_id: Some("desktop".to_string()),
+                session_id: Some(other_pty_id.clone()),
+            },
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let service = create_router(None)
+            .into_make_service_with_connect_info::<SocketAddr>()
+            .oneshot(remote_addr)
+            .await
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                let service = service.clone();
+                async move { service.oneshot(request).await }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), service)
+                .with_upgrades()
+                .await;
+        });
+
+        let mut req = "ws://localhost:54321/ws?session_id=remote-pty-sess"
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_static("http://localhost:54321"),
+        );
+        let (mut socket, _) = tokio_tungstenite::client_async(req, client_io)
+            .await
+            .unwrap();
+
+        socket
+            .send(WsClientMessage::text(
+                json!({"type": "pty_subscribe", "sessionId": other_pty_id}).to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(WsClientMessage::text(
+                json!({"type": "pty_write", "sessionId": other_pty_id, "data": "echo LEAK_TEST\n"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(WsClientMessage::text(
+                json!({"type": "pty_resize", "sessionId": other_pty_id, "cols": 111, "rows": 33})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(WsClientMessage::text(
+                json!({"type": "subscribe_locks", "workspacePath": other_str}).to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(WsClientMessage::text(
+                json!({
+                    "type": "subscribe_terminal_state",
+                    "workspacePath": other_str,
+                    "worktreeName": "secret-wt"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        socket
+            .send(WsClientMessage::text(
+                json!({
+                    "type": "broadcast_terminal_state",
+                    "workspacePath": other_str,
+                    "worktreeName": "poisoned-wt",
+                    "activatedTerminals": ["evil"],
+                    "terminalVisible": true
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        // Give server loop time to process all rejected frames
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Must receive zero messages for other_ws
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), socket.next())
+                .await
+                .is_err()
+        );
+        // Poisoned terminal state must NOT be recorded for other_ws
+        assert!(!crate::TERMINAL_STATES
+            .lock()
+            .unwrap()
+            .contains_key(&(other_str.clone(), "poisoned-wt".to_string())));
+
+        drop(socket);
+        server_task.abort();
+        let mut mgr = PTY_MANAGER.lock().unwrap();
+        let _ = mgr.close_session(&other_pty_id, "test cleanup");
+        let _ = mgr.close_session(&shared_pty_id, "test cleanup");
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn tcp_and_ws_concurrency_trackers_enforce_limits_and_release_on_drop() {
+        let tcp_tracker = Arc::new(IpConnectionTracker::new(32));
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let mut tcp_guards = Vec::new();
+        for _ in 0..32 {
+            tcp_guards.push(tcp_tracker.try_acquire(ip).expect("within limit"));
+        }
+        assert!(tcp_tracker.try_acquire(ip).is_none());
+        tcp_guards.pop();
+        assert!(tcp_tracker.try_acquire(ip).is_some());
+
+        let ws_tracker = Arc::new(WsConnectionTracker::new(32, 8));
+        let mut ws_guards = Vec::new();
+        for _ in 0..8 {
+            ws_guards.push(
+                ws_tracker
+                    .try_acquire("192.0.2.1", "sess-1")
+                    .expect("within per-ip/session limit"),
+            );
+        }
+        assert!(ws_tracker.try_acquire("192.0.2.1", "sess-2").is_none());
+        assert!(ws_tracker.try_acquire("192.0.2.2", "sess-1").is_none());
+        ws_guards.pop();
+        assert!(ws_tracker.try_acquire("192.0.2.1", "sess-1").is_some());
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn auth_verify_is_rate_limited_and_git_ref_validation_blocks_option_injection() {
+        let _serial = lock_coverage_tests();
+        let _guard = GlobalStateGuard::new();
+        enable_auth(b"test-auth-key", b"test-auth-salt", None);
+        *AUTH_RATE_LIMITER.lock().unwrap() = crate::AuthRateLimiter::new();
+
+        let addr = SocketAddr::from(([203, 0, 113, 88], 42000));
+        for attempt in 1..=6 {
+            let resp = request_with_addr(
+                addr,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"nonce": "bad", "proof": "bad"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            let expected = if attempt <= 5 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(resp.status(), expected);
+        }
+
+        // H-08: option-like / invalid ref names are rejected with 400
+        for bad_ref in ["--upload-pack=evil", "-c", "a..b", "bad ref", ""] {
+            assert_eq!(
+                h_create_pull_request(Json(json!({
+                    "path": "/tmp/missing",
+                    "baseBranch": bad_ref,
+                    "title": "PR",
+                    "body": "body"
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                h_sync_with_base_branch(Json(json!({
+                    "path": "/tmp/missing",
+                    "baseBranch": bad_ref
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                h_merge_to_test_branch(Json(json!({
+                    "path": "/tmp/missing",
+                    "testBranch": bad_ref
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                h_merge_to_base_branch(Json(json!({
+                    "path": "/tmp/missing",
+                    "baseBranch": bad_ref
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                h_check_remote_branch_exists(Json(json!({
+                    "path": "/tmp/missing",
+                    "branchName": bad_ref
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                h_get_branch_diff_stats(Json(json!({
+                    "path": "/tmp/missing",
+                    "baseBranch": bad_ref
+                })))
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn static_and_fallback_responses_receive_csp_security_headers() {
+        let _serial = lock_coverage_tests();
+        let _guard = GlobalStateGuard::new();
+
+        let resp = request_with_addr(
+            SocketAddr::from(([127, 0, 0, 1], 42010)),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/index.html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn mcp_router_enforces_single_use_scoped_grants_and_blocks_batch_tokens_on_single_step_routes(
+    ) {
+        let _serial = lock_coverage_tests();
+        let _guard = TempConfigRootGuard::new(crate::types::GlobalConfig::default());
+        crate::commands::mcp::clear_test_grants();
+        let mcp_token = "test-mcp-grant-token";
+        save_mcp_config(&McpConfig {
+            version: "0.1.2".to_string(),
+            http_port: 42819,
+            installed_at: "2026-11-25T00:00:00Z".to_string(),
+            capability_level: "operate".to_string(),
+            auth_token: mcp_token.to_string(),
+        })
+        .unwrap();
+
+        let router = mcp::build_mcp_router();
+        let project_path = "/tmp/wm-mcp-nonexistent-grant-repo";
+        let commit_token = crate::commands::mcp::insert_test_grant_for_intent(
+            crate::commands::mcp::McpConfirmIntent::CommitAndPush {
+                project_path: project_path.to_string(),
+                message: "feat: scoped".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Single-step mutating routes MUST NEVER accept batch approval tokens
+        for (uri, payload) in [
+            (
+                "/api/create_worktree",
+                json!({"name": "feat", "projects": []}),
+            ),
+            ("/api/mcp/archive_worktree", json!({"name": "feat"})),
+            ("/api/mcp/restore_worktree", json!({"name": "feat"})),
+            ("/api/mcp/delete_archived_worktree", json!({"name": "feat"})),
+            ("/api/deploy_to_main", json!({"worktree_name": "feat"})),
+            (
+                "/api/switch_branch",
+                json!({"path": project_path, "branch": "feat"}),
+            ),
+            ("/api/pull_current_branch", json!({"path": project_path})),
+            ("/api/switch_workspace", json!({"path": "/tmp/ws"})),
+            (
+                "/api/create_workspace",
+                json!({"name": "ws", "path": "/tmp/ws"}),
+            ),
+            ("/api/remove_workspace", json!({"path": "/tmp/ws"})),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
+                        .header("x-wtm-mcp-approval", &commit_token)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_text_contains(
+                resp,
+                StatusCode::BAD_REQUEST,
+                "桌面端未打开，无法向用户确认",
+            )
+            .await;
+        }
+
+        // Wrong path on commit_all rejected with 403
+        let wrong_path_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/commit_all")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &commit_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": "/tmp/other-repo", "message": "feat: scoped"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_path_resp.status(), StatusCode::FORBIDDEN);
+
+        // Authorized commit_all bypasses desktop confirm (fails at git layer instead) and consumes CommitAll
+        let first_commit = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/commit_all")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &commit_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": project_path, "message": "feat: scoped"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = text_response(first_commit).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.contains("桌面端未打开"));
+
+        // Replaying commit_all with the same token is forbidden (403)
+        let replay_commit = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/commit_all")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &commit_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": project_path, "message": "feat: scoped"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_commit.status(), StatusCode::FORBIDDEN);
+
+        // PushToRemote consumes the remaining flag once, then replay is forbidden
+        let first_push = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/push_to_remote")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &commit_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"path": project_path}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = text_response(first_push).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.contains("桌面端未打开"));
+
+        let replay_push = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/push_to_remote")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &commit_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"path": project_path}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_push.status(), StatusCode::FORBIDDEN);
+
+        // Merge grant enforces exact branches & target kind
+        let merge_token = crate::commands::mcp::insert_test_grant_for_intent(
+            crate::commands::mcp::McpConfirmIntent::Merge {
+                project_path: project_path.to_string(),
+                sync_base_branch: "uat".to_string(),
+                target_branch: "test".to_string(),
+                target_kind: crate::commands::mcp::MergeTargetKind::Test,
+            },
+        )
+        .await
+        .unwrap();
+
+        let wrong_base = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sync_with_base_branch")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &merge_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": project_path, "base_branch": "main"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_base.status(), StatusCode::FORBIDDEN);
+
+        let wrong_kind = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/merge_to_base_branch")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &merge_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": project_path, "base_branch": "test"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_kind.status(), StatusCode::FORBIDDEN);
+
+        for (uri, payload) in [
+            (
+                "/api/sync_with_base_branch",
+                json!({"path": project_path, "base_branch": "uat"}),
+            ),
+            ("/api/fetch_project_remote", json!({"path": project_path})),
+            (
+                "/api/merge_to_test_branch",
+                json!({"path": project_path, "test_branch": "test"}),
+            ),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:42819")
+                        .header("x-mcp-token", mcp_token)
+                        .header("x-wtm-mcp-approval", &merge_token)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, body) = text_response(resp).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!body.contains("桌面端未打开"));
+        }
+
+        let replay_merge = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/merge_to_test_branch")
+                    .header(header::HOST, "127.0.0.1:42819")
+                    .header("x-mcp-token", mcp_token)
+                    .header("x-wtm-mcp-approval", &merge_token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path": project_path, "test_branch": "test"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_merge.status(), StatusCode::FORBIDDEN);
+        crate::commands::mcp::clear_test_grants();
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn ws_upgrade_enforces_per_client_ws_limit_and_releases_on_drop() {
+        let _serial = lock_coverage_tests();
+        let _guard = GlobalStateGuard::new();
+        {
+            let mut share = SHARE_STATE.lock().unwrap();
+            share.active = true;
+            share.port = 54321;
+            share.auth_key = Some(b"secret-key".to_vec());
+        }
+        let sid = "ws-dos-limit-sess";
+        crate::state::register_authenticated_session(sid);
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_WS_PER_CLIENT {
+            guards.push(
+                WS_CONN_TRACKER
+                    .try_acquire("127.0.0.1", sid)
+                    .expect("seed ws slot"),
+            );
+        }
+
+        let mut blocked_req = format!("ws://localhost:54321/ws?session_id={sid}")
+            .into_client_request()
+            .unwrap();
+        blocked_req.headers_mut().insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_static("http://localhost:54321"),
+        );
+        let blocked_status =
+            ws_handshake_status(SocketAddr::from(([127, 0, 0, 1], 42020)), blocked_req).await;
+        assert_eq!(blocked_status, StatusCode::TOO_MANY_REQUESTS);
+
+        guards.pop();
+        let mut allowed_req = format!("ws://localhost:54321/ws?session_id={sid}")
+            .into_client_request()
+            .unwrap();
+        allowed_req.headers_mut().insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_static("http://localhost:54321"),
+        );
+        let allowed_status =
+            ws_handshake_status(SocketAddr::from(([127, 0, 0, 1], 42021)), allowed_req).await;
+        assert_eq!(allowed_status, StatusCode::SWITCHING_PROTOCOLS);
     }
 
     // TODO: websocket/ngrok integration test skipped

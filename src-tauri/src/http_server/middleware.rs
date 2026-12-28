@@ -34,25 +34,49 @@ pub(super) fn is_remote_request(addr: &SocketAddr, headers: &HeaderMap) -> bool 
     !is_loopback_request(addr) || is_forwarded_remote_request(headers)
 }
 
+fn has_active_tunnel() -> bool {
+    let Ok(state) = SHARE_STATE.lock() else {
+        return false;
+    };
+    state.active
+        && (state.ngrok_url.is_some()
+            || state.ngrok_task.is_some()
+            || state.wms_url.is_some()
+            || state.wms_task.is_some()
+            || state
+                .wms_connected
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 /// Extract the effective client IP for rate-limiting and client tracking.
 ///
 /// For direct LAN/loopback connections, uses the TCP peer IP.
-/// For proxied connections arriving from loopback (WMS tunnel / ngrok), parses the
-/// rightmost valid IP from `X-Forwarded-For` (harder for an external client to spoof
-/// than the leftmost entry), falling back to `X-Real-IP`.
+/// For proxied connections arriving from loopback (only when `TUNNEL_MARKER_HEADER` is
+/// present or a tunnel is active in `SHARE_STATE`), inspects ALL `X-Forwarded-For` header
+/// values in reverse order and parses comma-separated segments right-to-left (harder for an
+/// external client to spoof than the leftmost entry), falling back to `X-Real-IP`.
 /// Returns `(client_ip_key, is_forwarded)`.
 pub(super) fn extract_client_ip(addr: &SocketAddr, headers: &HeaderMap) -> (String, bool) {
-    if is_loopback_request(addr) && is_forwarded_remote_request(headers) {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            for candidate in xff.rsplit(',').map(str::trim) {
-                if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
-                    return (format!("proxy:{}", ip), true);
+    let trusted_forwarded = headers.contains_key(crate::wms_tunnel::TUNNEL_MARKER_HEADER)
+        || (is_forwarded_remote_request(headers) && has_active_tunnel());
+    if is_loopback_request(addr) && trusted_forwarded {
+        let xff_headers: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+        for header_val in xff_headers.into_iter().rev() {
+            if let Ok(xff) = header_val.to_str() {
+                for candidate in xff.rsplit(',').map(str::trim) {
+                    if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
+                        return (format!("proxy:{}", ip), true);
+                    }
                 }
             }
         }
-        if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            if let Ok(ip) = real_ip.trim().parse::<std::net::IpAddr>() {
-                return (format!("proxy:{}", ip), true);
+        let real_ips: Vec<_> = headers.get_all("x-real-ip").iter().collect();
+        for header_val in real_ips.into_iter().rev() {
+            if let Ok(real_ip) = header_val.to_str() {
+                if let Ok(ip) = real_ip.trim().parse::<std::net::IpAddr>() {
+                    return (format!("proxy:{}", ip), true);
+                }
             }
         }
         return ("proxy:unknown".to_string(), true);
@@ -77,10 +101,6 @@ pub(super) fn is_remote_allowed_path(path: &str) -> bool {
             | "/api/get_current_workspace"
             | "/api/set_window_workspace"
             | "/api/get_workspace_config"
-            | "/api/save_workspace_config"
-            | "/api/get_opened_workspaces"
-            | "/api/unregister_window"
-            | "/api/open_workspace_window"
             // Worktree & project lifecycle within the shared workspace
             | "/api/list_worktrees"
             | "/api/update_worktree_color"
@@ -362,6 +382,45 @@ pub(super) fn is_path_within_workspace(candidate: &str, workspace_root: &str) ->
     cand_canon == root_canon || cand_canon.starts_with(&format!("{}/", root_canon))
 }
 
+pub(super) fn is_same_workspace(candidate: &str, workspace_root: &str) -> bool {
+    let Some(cand_lex) = normalize_lexical(candidate) else {
+        return false;
+    };
+    let Some(root_lex) = normalize_lexical(workspace_root) else {
+        return false;
+    };
+
+    if path_key_for_prefix(&cand_lex) != path_key_for_prefix(&root_lex) {
+        return false;
+    }
+
+    path_key_for_prefix(&canonicalize_best_effort(&cand_lex))
+        == path_key_for_prefix(&canonicalize_best_effort(&root_lex))
+}
+
+fn validate_remote_path_value(
+    val: &serde_json::Value,
+    shared_ws: &str,
+    allow_null: bool,
+) -> Result<(), (StatusCode, &'static str)> {
+    if val.is_null() && allow_null {
+        return Ok(());
+    }
+    let Some(s) = val.as_str() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Invalid or non-string path parameter",
+        ));
+    };
+    if s.trim().is_empty() || !is_path_within_workspace(s, shared_ws) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside the shared workspace",
+        ));
+    }
+    Ok(())
+}
+
 fn is_allowed_remote_shell(shell: &str) -> bool {
     let trimmed = shell.trim();
     trimmed.is_empty()
@@ -416,76 +475,112 @@ pub(super) async fn remote_workspace_scope_middleware(request: Request, next: Ne
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large").into_response(),
     };
 
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        if let Some(obj) = json.as_object() {
-            // Validate all single-path fields (camelCase and snake_case)
-            const PATH_KEYS: &[&str] = &[
-                "path",
-                "cwd",
-                "pathPrefix",
-                "path_prefix",
-                "projectPath",
-                "project_path",
-                "workspacePath",
-                "workspace_path",
-            ];
-            for key in PATH_KEYS {
-                if let Some(val) = obj.get(*key).and_then(|v| v.as_str()) {
-                    if !val.trim().is_empty() && !is_path_within_workspace(val, &shared_ws) {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            "Path is outside the shared workspace",
-                        )
-                            .into_response();
-                    }
-                }
+    let is_empty_body = bytes.iter().all(|b| b.is_ascii_whitespace());
+    let parsed_json = if is_empty_body {
+        None
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(json) => Some(json),
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "Malformed JSON payload").into_response();
             }
+        }
+    };
 
-            // Nested `request.project_path` / `request.path` (e.g. switch_branch)
-            if let Some(req_obj) = obj.get("request").and_then(|v| v.as_object()) {
-                for key in ["project_path", "projectPath", "path"] {
-                    if let Some(val) = req_obj.get(key).and_then(|v| v.as_str()) {
-                        if !val.trim().is_empty() && !is_path_within_workspace(val, &shared_ws) {
-                            return (
-                                StatusCode::FORBIDDEN,
-                                "Path is outside the shared workspace",
-                            )
-                                .into_response();
-                        }
-                    }
+    let obj = parsed_json.as_ref().and_then(|v| v.as_object());
+    if let Some(obj) = obj {
+        // Validate all single-path fields (camelCase and snake_case)
+        const PATH_KEYS: &[&str] = &[
+            "path",
+            "cwd",
+            "pathPrefix",
+            "path_prefix",
+            "projectPath",
+            "project_path",
+            "workspacePath",
+            "workspace_path",
+        ];
+        for key in PATH_KEYS {
+            if let Some(val) = obj.get(*key) {
+                let allow_null = *key == "workspacePath" || *key == "workspace_path";
+                if let Err(err) = validate_remote_path_value(val, &shared_ws, allow_null) {
+                    return err.into_response();
                 }
             }
+        }
 
-            // Array path fields (`projectPaths` / `project_paths`)
-            for key in ["projectPaths", "project_paths"] {
-                if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(val) = item.as_str() {
-                            if !val.trim().is_empty() && !is_path_within_workspace(val, &shared_ws)
-                            {
-                                return (
-                                    StatusCode::FORBIDDEN,
-                                    "Path is outside the shared workspace",
-                                )
-                                    .into_response();
-                            }
-                        }
+        // Nested `request.project_path` / `request.projectPath` / `request.path` (e.g. switch_branch)
+        if let Some(req_obj) = obj.get("request").and_then(|v| v.as_object()) {
+            for key in ["project_path", "projectPath", "path"] {
+                if let Some(val) = req_obj.get(key) {
+                    if let Err(err) = validate_remote_path_value(val, &shared_ws, false) {
+                        return err.into_response();
                     }
                 }
             }
+        }
 
-            // Restrict PTY shell selection from remote clients to known shell IDs
-            if path == "/api/pty_create" {
-                if let Some(shell) = obj.get("shell").and_then(|v| v.as_str()) {
-                    if !is_allowed_remote_shell(shell) {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            "Custom shell path is not allowed from remote clients",
-                        )
-                            .into_response();
+        // Array path fields (`projectPaths` / `project_paths`)
+        for key in ["projectPaths", "project_paths"] {
+            if let Some(arr_val) = obj.get(key) {
+                let Some(arr) = arr_val.as_array() else {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Invalid or non-array path list parameter",
+                    )
+                        .into_response();
+                };
+                for item in arr {
+                    if let Err(err) = validate_remote_path_value(item, &shared_ws, false) {
+                        return err.into_response();
                     }
                 }
             }
+        }
+    }
+
+    // Route-specific mandatory path & shell enforcement
+    if path == "/api/pty_create" {
+        let cwd_ok = obj
+            .and_then(|o| o.get("cwd"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty() && is_path_within_workspace(s, &shared_ws));
+        if !cwd_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                "cwd is required and must be within the shared workspace",
+            )
+                .into_response();
+        }
+        if let Some(shell_val) = obj.and_then(|o| o.get("shell")) {
+            if !shell_val.is_null() {
+                let Some(shell) = shell_val.as_str() else {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Custom shell path is not allowed from remote clients",
+                    )
+                        .into_response();
+                };
+                if !is_allowed_remote_shell(shell) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Custom shell path is not allowed from remote clients",
+                    )
+                        .into_response();
+                }
+            }
+        }
+    } else if path == "/api/pty_close_by_path" {
+        let prefix_ok = obj
+            .and_then(|o| o.get("pathPrefix").or_else(|| o.get("path_prefix")))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty() && is_path_within_workspace(s, &shared_ws));
+        if !prefix_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                "pathPrefix is required and must be within the shared workspace",
+            )
+                .into_response();
         }
     }
 
@@ -536,11 +631,25 @@ mod tests {
     }
 
     #[test]
-    fn shared_endpoints_stay_remote_reachable() {
+    fn shared_endpoints_stay_remote_reachable_and_admin_workspace_endpoints_blocked() {
         // These are used by remote share clients and must NOT become localhost-only.
         assert!(!is_localhost_only_path("/api/pty_create"));
         assert!(!is_localhost_only_path("/api/list_worktrees"));
         assert!(!is_localhost_only_path("/api/get_file_diff"));
+        assert!(!is_localhost_only_path("/api/set_window_workspace"));
+
+        // C-01: workspace mutation & multi-window endpoints must be localhost-only
+        for path in [
+            "/api/save_workspace_config",
+            "/api/get_opened_workspaces",
+            "/api/open_workspace_window",
+            "/api/unregister_window",
+        ] {
+            assert!(
+                is_localhost_only_path(path),
+                "{path} must be restricted to localhost"
+            );
+        }
     }
 
     #[test]
@@ -619,6 +728,36 @@ mod tests {
         assert_eq!(
             super::extract_client_ip(&lan, &headers),
             ("192.168.1.50".to_string(), false)
+        );
+
+        // Multiple X-Forwarded-For headers must inspect headers in reverse order right-to-left
+        let mut multi_headers = super::HeaderMap::new();
+        multi_headers.insert(
+            crate::wms_tunnel::TUNNEL_MARKER_HEADER,
+            super::HeaderValue::from_static("1"),
+        );
+        multi_headers.append(
+            "x-forwarded-for",
+            super::HeaderValue::from_static("10.0.0.1, 10.0.0.2"),
+        );
+        multi_headers.append(
+            "x-forwarded-for",
+            super::HeaderValue::from_static("203.0.113.8, 198.51.100.42"),
+        );
+        assert_eq!(
+            super::extract_client_ip(&loopback, &multi_headers),
+            ("proxy:198.51.100.42".to_string(), true)
+        );
+
+        // Spoofed X-Forwarded-For on loopback without tunnel marker or active tunnel is ignored
+        let mut spoofed = super::HeaderMap::new();
+        spoofed.insert(
+            "x-forwarded-for",
+            super::HeaderValue::from_static("203.0.113.99"),
+        );
+        assert_eq!(
+            super::extract_client_ip(&loopback, &spoofed),
+            ("127.0.0.1".to_string(), false)
         );
     }
 }

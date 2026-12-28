@@ -1,26 +1,31 @@
 import axios, { AxiosInstance } from 'axios';
-import type { TransportMode } from '../types.js';
-import { getHttpTransportTimeouts, type Transport } from './config.js';
+import type { McpConfirmIntent, TransportMode } from '../types.js';
+import { getHttpTransportTimeouts, readMcpAuthToken, type Transport } from './config.js';
 
 const DEFAULT_PORT = 42819;
 const SCAN_START = 42800;
 const SCAN_END = 42900;
-export async function discoverHttpPort(preferred = DEFAULT_PORT): Promise<number> {
-  if (await isWorktreeManager(preferred)) return preferred;
+export async function discoverHttpPort(preferred = DEFAULT_PORT, authToken?: string): Promise<number> {
+  if (await isWorktreeManager(preferred, authToken)) return preferred;
   for (let start = SCAN_START; start <= SCAN_END; start += 20) {
     const batch = Array.from({ length: Math.min(20, SCAN_END - start + 1) }, (_, index) => start + index);
-    const found = (await Promise.all(batch.map(async (port) => (await isWorktreeManager(port) ? port : 0)))).find((port) => port > 0);
+    const found = (await Promise.all(batch.map(async (port) => (await isWorktreeManager(port, authToken) ? port : 0)))).find((port) => port > 0);
     if (found) return found;
   }
   return preferred;
 }
 
-async function isWorktreeManager(port: number): Promise<boolean> {
+async function isWorktreeManager(port: number, authToken?: string): Promise<boolean> {
   try {
+    const token = authToken ?? readMcpAuthToken();
     const response = await axios.post(
       `http://127.0.0.1:${port}/api/mcp/config`,
       {},
-      { timeout: 150, proxy: false }
+      {
+        timeout: 150,
+        proxy: false,
+        headers: token ? { 'X-Mcp-Token': token } : undefined,
+      }
     );
     return response.status === 200 && typeof response.data?.http_port === 'number';
   } catch {
@@ -33,15 +38,24 @@ export class HttpTransport implements Transport {
   private client: AxiosInstance;
   private port: number;
   private baseUrl: string;
+  private authTokenOverride?: string;
 
-  constructor(port: number = DEFAULT_PORT) {
+  constructor(port: number = DEFAULT_PORT, authToken?: string) {
     this.port = port;
+    this.authTokenOverride = authToken;
     this.baseUrl = `http://127.0.0.1:${this.port}`;
     this.client = axios.create({
       baseURL: `${this.baseUrl}/api`,
       timeout: getHttpTransportTimeouts().commandMs,
       proxy: false,
       headers: { 'Content-Type': 'application/json' },
+    });
+    this.client.interceptors.request.use((config) => {
+      const token = this.authTokenOverride ?? readMcpAuthToken();
+      if (token) {
+        config.headers.set('X-Mcp-Token', token);
+      }
+      return config;
     });
   }
 
@@ -211,8 +225,8 @@ export class HttpTransport implements Transport {
     return res.data;
   }
 
-  async requestConfirm(action: string, summary: string): Promise<string | void> {
-    const res = await this.client.post('/mcp/request_confirm', { action, summary }, { timeout: this.timeouts().confirmMs });
+  async requestConfirm(intent: McpConfirmIntent): Promise<string | void> {
+    const res = await this.client.post('/mcp/request_confirm', intent, { timeout: this.timeouts().confirmMs });
     const token = res.data?.approval_token;
     return typeof token === 'string' ? token : undefined;
   }

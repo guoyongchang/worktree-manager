@@ -2,7 +2,8 @@
 
 import { WorktreeMcpServer } from './server.js';
 import { MCP_CONFIG_PATH, readCapabilityLevel, readSavedHttpPort } from './transport/config.js';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { randomBytes } from 'crypto';
+import { chmodSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { homedir } from 'os';
 
@@ -56,18 +57,29 @@ async function uninstall() {
 
 function writeMcpConfig(): void {
   try {
+    const dir = dirname(MCP_CONFIG_PATH);
     if (existsSync(MCP_CONFIG_PATH)) {
       // 已有合法配置时不再覆写，避免覆盖桌面端写入的 version / installed_at / http_port / capability_level
       try {
         const parsed = JSON.parse(readFileSync(MCP_CONFIG_PATH, 'utf-8'));
-        if (parsed && typeof parsed === 'object') return;
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.auth_token === 'string' && parsed.auth_token.trim()) {
+            return;
+          }
+          const updated = {
+            ...parsed,
+            auth_token: randomBytes(32).toString('hex'),
+          };
+          writeFileSync(MCP_CONFIG_PATH, JSON.stringify(updated, null, 2), { mode: 0o600 });
+          chmodSync(MCP_CONFIG_PATH, 0o600);
+          return;
+        }
       } catch {
         // 文件损坏时重建默认配置
       }
     }
-    const dir = dirname(MCP_CONFIG_PATH);
     if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     const capabilityLevel = readCapabilityLevel('read');
     const mcpConfig = {
@@ -75,8 +87,10 @@ function writeMcpConfig(): void {
       http_port: readSavedHttpPort(),
       installed_at: new Date().toISOString(),
       capability_level: capabilityLevel,
+      auth_token: randomBytes(32).toString('hex'),
     };
-    writeFileSync(MCP_CONFIG_PATH, JSON.stringify(mcpConfig, null, 2));
+    writeFileSync(MCP_CONFIG_PATH, JSON.stringify(mcpConfig, null, 2), { mode: 0o600 });
+    chmodSync(MCP_CONFIG_PATH, 0o600);
   } catch (e) {
     console.error('Warning: Could not write MCP config:', e);
   }

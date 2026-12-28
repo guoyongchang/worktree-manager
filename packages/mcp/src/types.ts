@@ -81,4 +81,19 @@ export interface McpConfig {
   http_port: number;
   installed_at: string;
   capability_level: CapabilityLevel;
+  auth_token?: string;
 }
+
+export type McpConfirmIntent =
+  | {
+      intent: 'commit_and_push';
+      project_path: string;
+      message: string;
+    }
+  | {
+      intent: 'merge';
+      project_path: string;
+      sync_base_branch: string;
+      target_branch: string;
+      target_kind: 'test' | 'base' | 'uat';
+    };

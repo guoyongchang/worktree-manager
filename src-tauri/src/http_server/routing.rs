@@ -144,6 +144,7 @@ pub async fn h_set_mcp_capability(Json(payload): Json<serde_json::Value>) -> Res
         http_port: super::configured_mcp_port(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         capability_level: "read".to_string(),
+        auth_token: super::generate_mcp_auth_token(),
     });
     config.capability_level = level.to_string();
 

@@ -95,6 +95,7 @@ async function prepareMerge(
     syncBaseBranch?: string;
     fallbackSyncBase?: string;
     targetBranch: string;
+    targetKind: 'test' | 'base' | 'uat';
     diffBaseBranch?: string;
     diffTestBranch?: string;
     needRemoteFetchAfterSync: boolean;
@@ -156,13 +157,15 @@ async function prepareMerge(
 
   // 3b. 合并前（包括同步 base 等会改动工作区的步骤）必须弹出桌面确认。
   //     确认后拿到短期 token，后续 sync/fetch/merge 请求携带它以避免重复弹窗。
-  const branchText = currentBranch ?? '当前分支';
   let approvalToken: string | undefined;
   try {
-    const approval = await transport.requestConfirm(
-      `合并到 ${params.label}`,
-      `将把 ${params.projectPath} 的分支 ${branchText} 合并到 ${params.targetBranch}（合并前同步基线 ${syncBaseBranch}）。`
-    );
+    const approval = await transport.requestConfirm({
+      intent: 'merge',
+      project_path: params.projectPath,
+      sync_base_branch: syncBaseBranch,
+      target_branch: params.targetBranch,
+      target_kind: params.targetKind,
+    });
     approvalToken = typeof approval === 'string' ? approval : undefined;
   } catch (e) {
     return {
@@ -274,10 +277,11 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
       const authorName = args?.author_name as string | undefined;
       const authorEmail = args?.author_email as string | undefined;
       const skipHooks = typeof args?.skip_hooks === 'boolean' ? (args.skip_hooks as boolean) : undefined;
-      const approval = await transport.requestConfirm(
-        '提交并推送',
-        `将提交 ${projectPath} 的全部改动并推送到远程：${message.slice(0, 80)}`
-      );
+      const approval = await transport.requestConfirm({
+        intent: 'commit_and_push',
+        project_path: projectPath,
+        message,
+      });
       const approvalToken = typeof approval === 'string' ? approval : undefined;
       const committed = await transport.commitAll(
         projectPath,
@@ -309,6 +313,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         projectPath,
         syncBaseBranch: baseBranch,
         targetBranch: testBranch,
+        targetKind: 'test',
         diffBaseBranch: baseBranch,
         diffTestBranch: testBranch,
         needRemoteFetchAfterSync: true,
@@ -333,6 +338,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         projectPath,
         syncBaseBranch: baseBranch,
         targetBranch: baseBranch,
+        targetKind: 'base',
         diffBaseBranch: baseBranch,
         needRemoteFetchAfterSync: false,
         args,
@@ -358,6 +364,7 @@ export function buildAdvancedHandlers(transport: Transport): Record<string, Tool
         syncBaseBranch: baseBranch,
         fallbackSyncBase: uatBranch,
         targetBranch: uatBranch,
+        targetKind: 'uat',
         diffBaseBranch: uatBranch,
         needRemoteFetchAfterSync: false,
         args,

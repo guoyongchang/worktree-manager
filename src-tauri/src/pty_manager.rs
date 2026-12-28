@@ -576,6 +576,9 @@ fn normalize_path_for_match(p: &str) -> String {
 /// true path boundaries so a hyphen/name sibling like `<prefix>-extra` never matches.
 /// `normalized_prefix` must already be normalized via [`normalize_path_for_match`].
 fn path_is_within_prefix(cwd: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix.is_empty() || normalized_prefix == "/" {
+        return false;
+    }
     let cwd = normalize_path_for_match(cwd);
     cwd == normalized_prefix || cwd.starts_with(&format!("{}/", normalized_prefix))
 }
@@ -830,7 +833,7 @@ impl PtyManager {
             },
             child,
             shell_path,
-            cwd: cwd.to_string(),
+            cwd: crate::normalize_path(cwd.trim()),
             broadcast_tx,
             replay_buffer,
             last_size: (cols, rows),
@@ -998,6 +1001,17 @@ impl PtyManager {
             .map(|session| session.shell_path.clone())
     }
 
+    pub fn session_cwd(&self, id: &str) -> Option<String> {
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .get(id)
+            .and_then(|session| session.lock().ok())
+            .map(|session| session.cwd.clone())
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions
             .read()
@@ -1078,7 +1092,20 @@ impl PtyManager {
         // session id (where '/', '\\' and '#' all collapse to '-'). Id-prefix matching could not
         // tell a child path `<prefix>/sub` or duplicated tab `<prefix>#2` from a hyphen sibling
         // `<prefix>-extra`, so archiving one worktree could kill a sibling worktree's live PTYs.
-        let normalized_prefix = normalize_path_for_match(path_prefix);
+        let trimmed = path_prefix.trim();
+        let platform_norm = crate::normalize_path(trimmed);
+        let normalized_prefix = normalize_path_for_match(&platform_norm);
+        if trimmed.is_empty()
+            || platform_norm == "/"
+            || normalized_prefix.is_empty()
+            || normalized_prefix == "/"
+        {
+            log::warn!(
+                "[pty] Ignoring close_sessions_by_path_prefix with empty or root prefix: {:?}",
+                path_prefix
+            );
+            return vec![];
+        }
 
         // Collect IDs under read lock, then drop guard before write lock
         let sessions_to_close: Vec<String> = {
@@ -1715,6 +1742,45 @@ mod tests {
         assert!(!path_is_within_prefix("/root/wt/feature-extra", &prefix));
         assert!(!path_is_within_prefix("/root/wt/feature2", &prefix));
         assert!(!path_is_within_prefix("/root/other", &prefix));
+        assert!(!path_is_within_prefix("/root/wt/feature", ""));
+        assert!(!path_is_within_prefix("/root/wt/feature", "/"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[serial]
+    #[test]
+    fn session_cwd_returns_normalized_cwd_and_empty_or_root_prefix_closes_nothing() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let mut manager = PtyManager::new();
+        assert_eq!(manager.session_cwd("missing"), None);
+
+        let cwd = tempfile::tempdir().expect("pty cwd");
+        let id = unique_session_id("empty-prefix-guard");
+        let raw_cwd = format!(" {} ", cwd.path().to_string_lossy());
+        manager
+            .create_session(&id, &raw_cwd, 80, 24, Some("/bin/sh"))
+            .expect("create session");
+
+        assert_eq!(
+            manager.session_cwd(&id),
+            Some(crate::normalize_path(cwd.path().to_str().unwrap()))
+        );
+
+        for dangerous_prefix in ["", "   ", "/", "///", "\\"] {
+            let closed = manager.close_sessions_by_path_prefix(dangerous_prefix, "guard test");
+            assert!(
+                closed.is_empty(),
+                "prefix {dangerous_prefix:?} must never close PTYs"
+            );
+            assert!(
+                manager.has_session(&id),
+                "session should survive prefix {dangerous_prefix:?}"
+            );
+        }
+
+        manager.close_session(&id, "cleanup").unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]

@@ -8,6 +8,7 @@ import {
   MAX_IPC_TIMEOUT_SECONDS,
   getHttpTransportTimeouts,
   readIpcTimeoutSeconds,
+  readMcpAuthToken,
 } from './config.js';
 
 test('readIpcTimeoutSeconds reads, clamps up to 3600s, and falls back to system default', () => {
@@ -43,4 +44,20 @@ test('getHttpTransportTimeouts applies 1:1 commandMs and confirm headroom direct
     commandMs: 600_000,
     confirmMs: 720_000,
   });
+});
+
+test('readMcpAuthToken reads trimmed token from mcp.json and returns null when missing or empty', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wm-mcp-token-'));
+  try {
+    const mcpPath = join(dir, 'mcp.json');
+    assert.equal(readMcpAuthToken(mcpPath), null);
+
+    writeFileSync(mcpPath, JSON.stringify({ auth_token: '' }), 'utf-8');
+    assert.equal(readMcpAuthToken(mcpPath), null);
+
+    writeFileSync(mcpPath, JSON.stringify({ auth_token: '  secret-mcp-token  ' }), 'utf-8');
+    assert.equal(readMcpAuthToken(mcpPath), 'secret-mcp-token');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,7 +1,8 @@
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::pty_manager::PtyManager;
 use crate::types::{
@@ -91,6 +92,12 @@ pub(crate) const SESSION_ABSOLUTE_TTL: std::time::Duration =
 /// Maximum idle lifetime of an authenticated sharing session (4 hours).
 pub(crate) const SESSION_IDLE_TTL: std::time::Duration =
     std::time::Duration::from_secs(4 * 60 * 60);
+/// Maximum number of active sharing sessions retained simultaneously.
+pub(crate) const MAX_ACTIVE_SESSIONS: usize = 1024;
+/// Interval between periodic security-cache sweeps.
+const SECURITY_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+/// Also trigger periodic cache sweeps every N auth/session checks to bound growth under burst load.
+const SECURITY_CACHE_PRUNE_OPS: usize = 32;
 
 // 会话创建与最近活跃时间戳（用于绝对过期与空闲过期校验）
 pub(crate) static SESSION_METADATA: Lazy<Mutex<HashMap<String, SessionTiming>>> =
@@ -99,6 +106,9 @@ pub(crate) static SESSION_METADATA: Lazy<Mutex<HashMap<String, SessionTiming>>> 
 // 已连接的客户端追踪
 pub(crate) static CONNECTED_CLIENTS: Lazy<Mutex<HashMap<String, ConnectedClient>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+static LAST_SECURITY_PRUNE: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
+static SECURITY_PRUNE_OPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Redact a bearer session ID before writing it to logs.
 pub(crate) fn redact_session_id(sid: &str) -> String {
@@ -111,8 +121,167 @@ pub(crate) fn redact_session_id(sid: &str) -> String {
     }
 }
 
+/// Remove all expired sessions from `SESSION_METADATA`, `AUTHENTICATED_SESSIONS`, and
+/// `CONNECTED_CLIENTS` (acquiring one lock at a time to preserve lock-order safety).
+pub(crate) fn prune_expired_sessions() -> usize {
+    let now = Instant::now();
+    let expired: Vec<String> = {
+        let mut meta = SESSION_METADATA
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = Vec::new();
+        meta.retain(|sid, timing| {
+            let is_expired = now.duration_since(timing.created_at) >= SESSION_ABSOLUTE_TTL
+                || now.duration_since(timing.last_active) >= SESSION_IDLE_TTL;
+            if is_expired {
+                removed.push(sid.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    };
+
+    if !expired.is_empty() {
+        {
+            let mut sessions = AUTHENTICATED_SESSIONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for sid in &expired {
+                sessions.remove(sid);
+            }
+        }
+        if let Ok(mut clients) = CONNECTED_CLIENTS.lock() {
+            for sid in &expired {
+                clients.remove(sid);
+            }
+        }
+    }
+
+    expired.len()
+}
+
+/// Enforce an upper bound (`max_sessions`) on active tracked sessions by evicting the oldest-active
+/// entries once expired sessions have already been pruned.
+fn enforce_session_capacity_with_limit(max_sessions: usize) {
+    let evicted: Vec<String> = {
+        let mut meta = SESSION_METADATA
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if meta.len() < max_sessions {
+            return;
+        }
+        let target_keep = max_sessions.saturating_sub(1);
+        let to_remove = meta.len().saturating_sub(target_keep);
+        let mut entries: Vec<(String, Instant)> = meta
+            .iter()
+            .map(|(sid, timing)| (sid.clone(), timing.last_active))
+            .collect();
+        entries.sort_by_key(|(_, last_active)| *last_active);
+        let evicted: Vec<String> = entries
+            .into_iter()
+            .take(to_remove)
+            .map(|(sid, _)| sid)
+            .collect();
+        for sid in &evicted {
+            meta.remove(sid);
+        }
+        evicted
+    };
+
+    if !evicted.is_empty() {
+        {
+            let mut sessions = AUTHENTICATED_SESSIONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for sid in &evicted {
+                sessions.remove(sid);
+            }
+        }
+        if let Ok(mut clients) = CONNECTED_CLIENTS.lock() {
+            for sid in &evicted {
+                clients.remove(sid);
+            }
+        }
+    }
+}
+
+/// Immediately prune expired entries from `SESSION_METADATA`/`AUTHENTICATED_SESSIONS`,
+/// `AUTH_RATE_LIMITER`, and `NONCE_CACHE`.
+pub(crate) fn prune_security_caches_now() {
+    prune_expired_sessions();
+    if let Ok(mut limiter) = AUTH_RATE_LIMITER.lock() {
+        limiter.cleanup();
+    }
+    if let Ok(mut cache) = NONCE_CACHE.lock() {
+        cache.cleanup();
+    }
+    if let Ok(mut last) = LAST_SECURITY_PRUNE.lock() {
+        *last = Instant::now();
+    }
+}
+
+/// Periodically prune expired entries across auth/session caches without blocking every fast path.
+pub(crate) fn maybe_prune_security_caches() {
+    let op = SECURITY_PRUNE_OPS.fetch_add(1, Ordering::Relaxed);
+    let interval_elapsed = LAST_SECURITY_PRUNE
+        .lock()
+        .map(|last| last.elapsed() >= SECURITY_CACHE_PRUNE_INTERVAL)
+        .unwrap_or(false);
+    if op.is_multiple_of(SECURITY_CACHE_PRUNE_OPS) || interval_elapsed {
+        prune_security_caches_now();
+    }
+}
+
+/// Check and record an authentication attempt against `AUTH_RATE_LIMITER`, periodically pruning
+/// expired per-IP buckets so spoofed/rotating IPs cannot accumulate unbounded state.
+pub(crate) fn check_auth_rate_limit(ip: &str) -> bool {
+    let op = SECURITY_PRUNE_OPS.fetch_add(1, Ordering::Relaxed);
+    let interval_elapsed = LAST_SECURITY_PRUNE
+        .lock()
+        .map(|last| last.elapsed() >= SECURITY_CACHE_PRUNE_INTERVAL)
+        .unwrap_or(false);
+    let should_prune = op.is_multiple_of(SECURITY_CACHE_PRUNE_OPS) || interval_elapsed;
+
+    let allowed = AUTH_RATE_LIMITER
+        .lock()
+        .map(|mut limiter| {
+            if should_prune {
+                limiter.cleanup();
+            }
+            limiter.check_and_record(ip)
+        })
+        .unwrap_or(false);
+
+    if should_prune {
+        if let Ok(mut cache) = NONCE_CACHE.lock() {
+            cache.cleanup();
+        }
+        prune_expired_sessions();
+        if let Ok(mut last) = LAST_SECURITY_PRUNE.lock() {
+            *last = Instant::now();
+        }
+    }
+
+    allowed
+}
+
+/// Generate a challenge nonce while pruning expired nonces first so unverified challenges do not
+/// accumulate unbounded memory.
+pub(crate) fn generate_auth_nonce() -> Result<String, String> {
+    let mut cache = NONCE_CACHE
+        .lock()
+        .map_err(|_| "Internal error".to_string())?;
+    cache.cleanup();
+    cache.generate()
+}
+
 /// Register a newly authenticated session in both the active session set and TTL tracker.
 pub(crate) fn register_authenticated_session(sid: &str) {
+    prune_expired_sessions();
+    enforce_session_capacity_with_limit(MAX_ACTIVE_SESSIONS);
+
     let now = std::time::Instant::now();
     {
         let mut sessions = AUTHENTICATED_SESSIONS
@@ -216,6 +385,7 @@ pub(crate) fn validate_and_touch_session(sid: &str) -> bool {
         return false;
     }
 
+    maybe_prune_security_caches();
     true
 }
 pub(crate) static TOKIO_RT: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
@@ -777,5 +947,99 @@ mod tests {
             1,
             "more than one thread was in the critical section at once"
         );
+    }
+
+    #[serial]
+    #[test]
+    fn prune_expired_sessions_evicts_expired_entries_and_bounds_capacity() {
+        let _guard = StateGuard::isolated();
+        let prev_sessions = std::mem::take(
+            &mut *AUTHENTICATED_SESSIONS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        let prev_meta =
+            std::mem::take(&mut *SESSION_METADATA.lock().unwrap_or_else(|p| p.into_inner()));
+        let prev_clients =
+            std::mem::take(&mut *CONNECTED_CLIENTS.lock().unwrap_or_else(|p| p.into_inner()));
+
+        register_authenticated_session("expired-idle");
+        register_authenticated_session("active-session");
+        {
+            let mut clients = CONNECTED_CLIENTS.lock().unwrap();
+            for sid in ["expired-idle", "active-session"] {
+                clients.insert(
+                    sid.to_string(),
+                    ConnectedClient {
+                        session_id: sid.to_string(),
+                        ip: "127.0.0.1".to_string(),
+                        user_agent: "test".to_string(),
+                        authenticated_at: "2026-06-11T00:00:00Z".to_string(),
+                        last_active: "2026-06-11T00:00:00Z".to_string(),
+                        ws_connected: false,
+                    },
+                );
+            }
+        }
+        {
+            let mut meta = SESSION_METADATA.lock().unwrap();
+            meta.get_mut("expired-idle").unwrap().last_active =
+                Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
+        }
+
+        let pruned = prune_expired_sessions();
+        assert_eq!(pruned, 1);
+        assert!(!AUTHENTICATED_SESSIONS
+            .lock()
+            .unwrap()
+            .contains("expired-idle"));
+        assert!(!CONNECTED_CLIENTS
+            .lock()
+            .unwrap()
+            .contains_key("expired-idle"));
+        assert!(AUTHENTICATED_SESSIONS
+            .lock()
+            .unwrap()
+            .contains("active-session"));
+
+        // Capacity enforcement evicts oldest session when over limit
+        register_authenticated_session("newer-session");
+        {
+            let mut meta = SESSION_METADATA.lock().unwrap();
+            meta.get_mut("active-session").unwrap().last_active =
+                Instant::now() - Duration::from_secs(10);
+        }
+        enforce_session_capacity_with_limit(2);
+        assert!(!AUTHENTICATED_SESSIONS
+            .lock()
+            .unwrap()
+            .contains("active-session"));
+        assert!(AUTHENTICATED_SESSIONS
+            .lock()
+            .unwrap()
+            .contains("newer-session"));
+
+        *AUTHENTICATED_SESSIONS.lock().unwrap() = prev_sessions;
+        *SESSION_METADATA.lock().unwrap() = prev_meta;
+        *CONNECTED_CLIENTS.lock().unwrap() = prev_clients;
+    }
+
+    #[serial]
+    #[test]
+    fn prune_security_caches_prunes_nonces_and_rate_limiter_on_call() {
+        let _guard = StateGuard::isolated();
+        let prev_limiter = std::mem::replace(
+            &mut *AUTH_RATE_LIMITER.lock().unwrap(),
+            AuthRateLimiter::new(),
+        );
+        let prev_nonces = std::mem::replace(&mut *NONCE_CACHE.lock().unwrap(), NonceCache::new());
+
+        let nonce = generate_auth_nonce().expect("generate nonce");
+        assert!(NONCE_CACHE.lock().unwrap().consume(&nonce).is_some());
+        assert!(check_auth_rate_limit("203.0.113.10"));
+        prune_security_caches_now();
+
+        *AUTH_RATE_LIMITER.lock().unwrap() = prev_limiter;
+        *NONCE_CACHE.lock().unwrap() = prev_nonces;
     }
 }

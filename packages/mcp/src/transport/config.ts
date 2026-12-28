@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { watch } from 'chokidar';
-import type { CapabilityLevel, TransportMode, WorkspaceRef } from '../types.js';
+import type { CapabilityLevel, McpConfirmIntent, TransportMode, WorkspaceRef } from '../types.js';
 
 const GLOBAL_CONFIG_PATH = '.config/worktree-manager/global.json';
 
@@ -80,6 +80,18 @@ export function readSavedHttpPort(fallback = DEFAULT_HTTP_PORT): number {
   return fallback;
 }
 
+export function readMcpAuthToken(configPath = MCP_CONFIG_PATH): string | null {
+  try {
+    if (existsSync(configPath)) {
+      const cfg = JSON.parse(readFileSync(configPath, 'utf-8'));
+      if (typeof cfg?.auth_token === 'string' && cfg.auth_token.trim()) {
+        return cfg.auth_token.trim();
+      }
+    }
+  } catch {}
+  return null;
+}
+
 export function readHttpPort(fallback = DEFAULT_HTTP_PORT): number {
   const index = process.argv.indexOf('--port');
   const fromArg = index < 0 ? Number.NaN : Number(process.argv[index + 1]);
@@ -127,7 +139,7 @@ export interface Transport extends BaseTransport {
   syncWithBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown>;
   mergeToTest(projectPath: string, testBranch: string, approvalToken?: string): Promise<unknown>;
   mergeToBase(projectPath: string, baseBranch: string, approvalToken?: string): Promise<unknown>;
-  requestConfirm(action: string, summary: string): Promise<string | void>;
+  requestConfirm(intent: McpConfirmIntent): Promise<string | void>;
   createWorkspace(name: string, path: string): Promise<unknown>;
   removeWorkspace(path: string): Promise<unknown>;
   restoreWorktree(name: string): Promise<unknown>;

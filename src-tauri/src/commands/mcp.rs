@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio::sync::oneshot;
 
@@ -12,32 +12,219 @@ use crate::http_server::{load_mcp_config, save_mcp_config, McpConfig};
 static MCP_CONFIRMS: LazyLock<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const MCP_APPROVAL_TTL: Duration = Duration::from_secs(900);
+const MCP_APPROVAL_TTL: Duration = Duration::from_secs(90);
 
-/// Tokens issued after a successful desktop confirmation. Multi-step MCP tools
-/// (merge / commit_and_push) reuse one token across their internal calls so the
-/// user approves the whole operation once.
-static MCP_APPROVALS: LazyLock<Mutex<HashMap<String, Instant>>> =
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTargetKind {
+    Test,
+    Base,
+    Uat,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpConfirmIntent {
+    CommitAndPush {
+        project_path: String,
+        message: String,
+    },
+    Merge {
+        project_path: String,
+        sync_base_branch: String,
+        target_branch: String,
+        target_kind: MergeTargetKind,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpApprovalStep {
+    CommitAll {
+        project_path: String,
+    },
+    PushToRemote {
+        project_path: String,
+    },
+    SyncWithBase {
+        project_path: String,
+        base_branch: String,
+    },
+    FetchRemote {
+        project_path: String,
+    },
+    MergeTarget {
+        project_path: String,
+        target_branch: String,
+        is_test_target: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum McpConfirmError {
+    Forbidden(String),
+    ConfirmFailed(String),
+}
+
+#[derive(Debug, Clone)]
+enum McpGrantKind {
+    CommitAndPush {
+        project_path: String,
+        commit_remaining: bool,
+        push_remaining: bool,
+    },
+    Merge {
+        project_path: String,
+        sync_base_branch: String,
+        target_branch: String,
+        is_test_target: bool,
+        sync_remaining: bool,
+        fetch_remaining: bool,
+        merge_remaining: bool,
+    },
+}
+
+impl McpGrantKind {
+    fn is_exhausted(&self) -> bool {
+        match self {
+            Self::CommitAndPush {
+                commit_remaining,
+                push_remaining,
+                ..
+            } => !*commit_remaining && !*push_remaining,
+            Self::Merge {
+                sync_remaining,
+                fetch_remaining,
+                merge_remaining,
+                ..
+            } => !*sync_remaining && !*fetch_remaining && !*merge_remaining,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct McpApprovalGrant {
+    expires_at: Instant,
+    kind: McpGrantKind,
+}
+
+/// Short-lived (90s), scope-bound, single-use-per-step approval grants issued after a
+/// server-rendered desktop confirmation for `commit_and_push` or `merge`.
+static MCP_APPROVAL_GRANTS: LazyLock<Mutex<HashMap<String, McpApprovalGrant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn confirms() -> &'static Mutex<HashMap<String, oneshot::Sender<bool>>> {
     &MCP_CONFIRMS
 }
 
-fn approvals() -> &'static Mutex<HashMap<String, Instant>> {
-    &MCP_APPROVALS
+fn grants() -> &'static Mutex<HashMap<String, McpApprovalGrant>> {
+    &MCP_APPROVAL_GRANTS
 }
 
-fn prune_expired_approvals(map: &mut HashMap<String, Instant>) {
+fn prune_expired_grants(map: &mut HashMap<String, McpApprovalGrant>) {
     let now = Instant::now();
-    map.retain(|_, expires_at| *expires_at > now);
+    map.retain(|_, grant| grant.expires_at > now && !grant.kind.is_exhausted());
+}
+
+fn normalize_grant_path(path: &str) -> String {
+    let normalized = crate::normalize_path(path.trim()).replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+async fn prepare_confirm_intent(
+    intent: &McpConfirmIntent,
+) -> Result<(String, String, McpGrantKind), String> {
+    match intent {
+        McpConfirmIntent::CommitAndPush {
+            project_path,
+            message,
+        } => {
+            let trimmed_path = project_path.trim();
+            if trimmed_path.is_empty() {
+                return Err("project_path is required".to_string());
+            }
+            let trimmed_msg = message.trim();
+            if trimmed_msg.is_empty() {
+                return Err("message is required".to_string());
+            }
+            let display_path = crate::normalize_path(trimmed_path);
+            let preview: String = trimmed_msg.chars().take(80).collect();
+            let action = "提交并推送".to_string();
+            let summary = format!(
+                "将提交 {} 的全部改动并推送到远程：{}",
+                display_path, preview
+            );
+            let grant = McpGrantKind::CommitAndPush {
+                project_path: normalize_grant_path(trimmed_path),
+                commit_remaining: true,
+                push_remaining: true,
+            };
+            Ok((action, summary, grant))
+        }
+        McpConfirmIntent::Merge {
+            project_path,
+            sync_base_branch,
+            target_branch,
+            target_kind,
+        } => {
+            let trimmed_path = project_path.trim();
+            if trimmed_path.is_empty() {
+                return Err("project_path is required".to_string());
+            }
+            let sync_base = sync_base_branch.trim();
+            let target = target_branch.trim();
+            crate::utils::validate_git_ref_name(sync_base)?;
+            crate::utils::validate_git_ref_name(target)?;
+
+            let display_path = crate::normalize_path(trimmed_path);
+            let probe_path = display_path.clone();
+            let current_branch = tokio::task::spawn_blocking(move || {
+                crate::git_ops::current_branch_for_merge(Path::new(&probe_path)).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(ref branch) = current_branch {
+                crate::git_ops::validate_merge_source_branch(
+                    Path::new(&display_path),
+                    branch,
+                    target,
+                )?;
+            }
+
+            let action = match target_kind {
+                MergeTargetKind::Test => "合并到测试分支".to_string(),
+                MergeTargetKind::Uat => "合并到 UAT".to_string(),
+                MergeTargetKind::Base => format!("合并到基线 {}", target),
+            };
+            let branch_text = current_branch.as_deref().unwrap_or("当前分支");
+            let summary = format!(
+                "将把 {} 的分支 {} 合并到 {}（合并前同步基线 {}）。",
+                display_path, branch_text, target, sync_base
+            );
+            let grant = McpGrantKind::Merge {
+                project_path: normalize_grant_path(trimmed_path),
+                sync_base_branch: sync_base.to_string(),
+                target_branch: target.to_string(),
+                is_test_target: matches!(target_kind, MergeTargetKind::Test),
+                sync_remaining: true,
+                fetch_remaining: true,
+                merge_remaining: true,
+            };
+            Ok((action, summary, grant))
+        }
+    }
 }
 
 pub async fn request_mcp_confirm(action: String, summary: String) -> Result<(), String> {
-    request_mcp_confirm_token(action, summary).await.map(|_| ())
-}
-
-pub async fn request_mcp_confirm_token(action: String, summary: String) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     confirms()
@@ -55,15 +242,7 @@ pub async fn request_mcp_confirm_token(action: String, summary: String) -> Resul
         return Err("桌面端未打开，无法向用户确认".to_string());
     }
     match tokio::time::timeout(Duration::from_secs(120), rx).await {
-        Ok(Ok(true)) => {
-            let token = uuid::Uuid::new_v4().to_string();
-            let mut map = approvals()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            prune_expired_approvals(&mut map);
-            map.insert(token.clone(), Instant::now() + MCP_APPROVAL_TTL);
-            Ok(token)
-        }
+        Ok(Ok(true)) => Ok(()),
         Ok(Ok(false)) | Ok(Err(_)) => Err("用户取消了这次操作".to_string()),
         Err(_) => {
             confirms().lock().ok().and_then(|mut map| map.remove(&id));
@@ -72,61 +251,380 @@ pub async fn request_mcp_confirm_token(action: String, summary: String) -> Resul
     }
 }
 
-pub fn is_valid_mcp_approval(token: &str) -> bool {
-    let mut map = approvals()
+fn insert_grant(kind: McpGrantKind) -> String {
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut map = grants()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    prune_expired_approvals(&mut map);
-    map.contains_key(token)
+    prune_expired_grants(&mut map);
+    map.insert(
+        token.clone(),
+        McpApprovalGrant {
+            expires_at: Instant::now() + MCP_APPROVAL_TTL,
+            kind,
+        },
+    );
+    token
 }
 
-/// Require either a valid approval token from the current operation or a fresh
-/// desktop confirmation.
-pub async fn ensure_mcp_confirmed(
+pub async fn request_mcp_confirm_intent(intent: McpConfirmIntent) -> Result<String, String> {
+    let (action, summary, grant_kind) = prepare_confirm_intent(&intent).await?;
+    request_mcp_confirm(action, summary).await?;
+    Ok(insert_grant(grant_kind))
+}
+
+pub fn consume_mcp_approval_step(token: &str, step: &McpApprovalStep) -> Result<(), String> {
+    let mut map = grants()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prune_expired_grants(&mut map);
+
+    let Some(grant) = map.get_mut(token) else {
+        return Err("审批令牌无效或已过期，请重新确认".to_string());
+    };
+
+    let matched = match (&mut grant.kind, step) {
+        (
+            McpGrantKind::CommitAndPush {
+                project_path: grant_path,
+                commit_remaining,
+                ..
+            },
+            McpApprovalStep::CommitAll { project_path },
+        ) if *commit_remaining && normalize_grant_path(project_path) == *grant_path => {
+            *commit_remaining = false;
+            true
+        }
+        (
+            McpGrantKind::CommitAndPush {
+                project_path: grant_path,
+                push_remaining,
+                ..
+            },
+            McpApprovalStep::PushToRemote { project_path },
+        ) if *push_remaining && normalize_grant_path(project_path) == *grant_path => {
+            *push_remaining = false;
+            true
+        }
+        (
+            McpGrantKind::Merge {
+                project_path: grant_path,
+                sync_base_branch,
+                sync_remaining,
+                ..
+            },
+            McpApprovalStep::SyncWithBase {
+                project_path,
+                base_branch,
+            },
+        ) if *sync_remaining
+            && normalize_grant_path(project_path) == *grant_path
+            && base_branch.trim() == sync_base_branch =>
+        {
+            *sync_remaining = false;
+            true
+        }
+        (
+            McpGrantKind::Merge {
+                project_path: grant_path,
+                fetch_remaining,
+                ..
+            },
+            McpApprovalStep::FetchRemote { project_path },
+        ) if *fetch_remaining && normalize_grant_path(project_path) == *grant_path => {
+            *fetch_remaining = false;
+            true
+        }
+        (
+            McpGrantKind::Merge {
+                project_path: grant_path,
+                target_branch: grant_target,
+                is_test_target: grant_is_test,
+                sync_remaining,
+                fetch_remaining,
+                merge_remaining,
+                ..
+            },
+            McpApprovalStep::MergeTarget {
+                project_path,
+                target_branch,
+                is_test_target,
+            },
+        ) if *merge_remaining
+            && normalize_grant_path(project_path) == *grant_path
+            && target_branch.trim() == grant_target
+            && *is_test_target == *grant_is_test =>
+        {
+            // MergeTarget is the terminal step of the merge flow; mark any skipped
+            // optional steps (e.g. FetchRemote when sync_base == target) exhausted.
+            *sync_remaining = false;
+            *fetch_remaining = false;
+            *merge_remaining = false;
+            true
+        }
+        _ => false,
+    };
+
+    if grant.kind.is_exhausted() {
+        map.remove(token);
+    }
+
+    if matched {
+        Ok(())
+    } else {
+        Err("审批令牌不适用于当前操作或步骤已被使用".to_string())
+    }
+}
+
+/// Require either a valid single-use step from a short-lived scoped grant or a fresh
+/// interactive desktop confirmation (when no token header was supplied).
+pub async fn ensure_mcp_step_confirmed(
     token: Option<&str>,
+    step: McpApprovalStep,
     action: String,
     summary: String,
-) -> Result<(), String> {
-    if token.is_some_and(is_valid_mcp_approval) {
-        return Ok(());
+) -> Result<(), McpConfirmError> {
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        return consume_mcp_approval_step(tok, &step).map_err(McpConfirmError::Forbidden);
     }
-    request_mcp_confirm(action, summary).await
+    request_mcp_confirm(action, summary)
+        .await
+        .map_err(McpConfirmError::ConfirmFailed)
+}
+
+#[cfg(test)]
+pub(crate) async fn insert_test_grant_for_intent(
+    intent: McpConfirmIntent,
+) -> Result<String, String> {
+    let (_, _, grant_kind) = prepare_confirm_intent(&intent).await?;
+    Ok(insert_grant(grant_kind))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_grants() {
+    grants()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
 
     #[test]
-    fn approval_tokens_are_validated_and_expired_tokens_are_pruned() {
-        let valid = "valid-token";
-        let expired = "expired-token";
-        {
-            let mut map = approvals().lock().unwrap();
-            map.insert(valid.to_string(), Instant::now() + Duration::from_secs(30));
-            map.insert(expired.to_string(), Instant::now() - Duration::from_secs(1));
-        }
-        assert!(is_valid_mcp_approval(valid));
-        assert!(!is_valid_mcp_approval(expired));
-        assert!(!is_valid_mcp_approval("unknown"));
-        approvals().lock().unwrap().clear();
+    fn intent_deserialization_rejects_arbitrary_action_and_summary() {
+        let raw = serde_json::json!({
+            "action": "任意标题",
+            "summary": "伪造摘要"
+        });
+        assert!(serde_json::from_value::<McpConfirmIntent>(raw).is_err());
+
+        let extra = serde_json::json!({
+            "intent": "commit_and_push",
+            "project_path": "/ws/api",
+            "message": "feat: test",
+            "action": "spoof"
+        });
+        assert!(serde_json::from_value::<McpConfirmIntent>(extra).is_err());
     }
 
     #[tokio::test]
-    async fn valid_approval_token_skips_desktop_confirmation() {
-        let token = "test-approved-token".to_string();
-        approvals()
-            .lock()
-            .unwrap()
-            .insert(token.clone(), Instant::now() + Duration::from_secs(30));
-        let result = ensure_mcp_confirmed(
-            Some(token.as_str()),
-            "测试".to_string(),
-            "无需再次弹窗".to_string(),
+    async fn prepare_confirm_intent_validates_refs_and_renders_server_side_text() {
+        let bad_ref = McpConfirmIntent::Merge {
+            project_path: "/ws/api".to_string(),
+            sync_base_branch: "--upload-pack=evil".to_string(),
+            target_branch: "test".to_string(),
+            target_kind: MergeTargetKind::Test,
+        };
+        assert!(prepare_confirm_intent(&bad_ref).await.is_err());
+
+        let valid_merge = McpConfirmIntent::Merge {
+            project_path: "/ws/api/".to_string(),
+            sync_base_branch: "uat".to_string(),
+            target_branch: "test".to_string(),
+            target_kind: MergeTargetKind::Test,
+        };
+        let (action, summary, _) = prepare_confirm_intent(&valid_merge).await.unwrap();
+        assert_eq!(action, "合并到测试分支");
+        assert!(summary.contains("/ws/api/"));
+        assert!(summary.contains("合并到 test"));
+        assert!(summary.contains("同步基线 uat"));
+
+        let valid_commit = McpConfirmIntent::CommitAndPush {
+            project_path: "/ws/api".to_string(),
+            message: "feat: add guard".to_string(),
+        };
+        let (action, summary, _) = prepare_confirm_intent(&valid_commit).await.unwrap();
+        assert_eq!(action, "提交并推送");
+        assert!(summary.contains("/ws/api"));
+        assert!(summary.contains("feat: add guard"));
+    }
+
+    #[serial]
+    #[test]
+    fn commit_and_push_grant_is_scoped_single_use_per_step_and_prunes_expired() {
+        grants().lock().unwrap().clear();
+
+        let token = insert_grant(McpGrantKind::CommitAndPush {
+            project_path: normalize_grant_path("/ws/projects/api"),
+            commit_remaining: true,
+            push_remaining: true,
+        });
+        let expired_token = "expired-grant".to_string();
+        grants().lock().unwrap().insert(
+            expired_token.clone(),
+            McpApprovalGrant {
+                expires_at: Instant::now() - Duration::from_secs(1),
+                kind: McpGrantKind::CommitAndPush {
+                    project_path: normalize_grant_path("/ws/projects/api"),
+                    commit_remaining: true,
+                    push_remaining: true,
+                },
+            },
+        );
+
+        // Wrong path or wrong operation must be rejected
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::CommitAll {
+                project_path: "/ws/projects/other".to_string(),
+            }
         )
-        .await;
-        approvals().lock().unwrap().clear();
-        assert!(result.is_ok());
+        .is_err());
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::MergeTarget {
+                project_path: "/ws/projects/api".to_string(),
+                target_branch: "main".to_string(),
+                is_test_target: false,
+            }
+        )
+        .is_err());
+        assert!(consume_mcp_approval_step(
+            &expired_token,
+            &McpApprovalStep::CommitAll {
+                project_path: "/ws/projects/api".to_string(),
+            }
+        )
+        .is_err());
+
+        // CommitAll succeeds once (with trailing slash normalization), then replay fails
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::CommitAll {
+                project_path: "/ws/projects/api/".to_string(),
+            }
+        )
+        .is_ok());
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::CommitAll {
+                project_path: "/ws/projects/api".to_string(),
+            }
+        )
+        .is_err());
+
+        // PushToRemote succeeds once, then grant is exhausted and removed
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::PushToRemote {
+                project_path: "/ws/projects/api".to_string(),
+            }
+        )
+        .is_ok());
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::PushToRemote {
+                project_path: "/ws/projects/api".to_string(),
+            }
+        )
+        .is_err());
+        assert!(grants().lock().unwrap().is_empty());
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn merge_grant_enforces_exact_branches_target_kind_and_single_use_steps() {
+        grants().lock().unwrap().clear();
+
+        let token = insert_grant(McpGrantKind::Merge {
+            project_path: normalize_grant_path("/ws/projects/api"),
+            sync_base_branch: "uat".to_string(),
+            target_branch: "test".to_string(),
+            is_test_target: true,
+            sync_remaining: true,
+            fetch_remaining: true,
+            merge_remaining: true,
+        });
+
+        // Wrong base branch or wrong target kind rejected
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::SyncWithBase {
+                project_path: "/ws/projects/api".to_string(),
+                base_branch: "main".to_string(),
+            }
+        )
+        .is_err());
+        assert!(consume_mcp_approval_step(
+            &token,
+            &McpApprovalStep::MergeTarget {
+                project_path: "/ws/projects/api".to_string(),
+                target_branch: "test".to_string(),
+                is_test_target: false,
+            }
+        )
+        .is_err());
+
+        assert!(ensure_mcp_step_confirmed(
+            Some(&token),
+            McpApprovalStep::SyncWithBase {
+                project_path: "/ws/projects/api".to_string(),
+                base_branch: "uat".to_string(),
+            },
+            String::new(),
+            String::new(),
+        )
+        .await
+        .is_ok());
+        assert!(ensure_mcp_step_confirmed(
+            Some(&token),
+            McpApprovalStep::FetchRemote {
+                project_path: "/ws/projects/api".to_string(),
+            },
+            String::new(),
+            String::new(),
+        )
+        .await
+        .is_ok());
+        assert!(ensure_mcp_step_confirmed(
+            Some(&token),
+            McpApprovalStep::MergeTarget {
+                project_path: "/ws/projects/api".to_string(),
+                target_branch: "test".to_string(),
+                is_test_target: true,
+            },
+            String::new(),
+            String::new(),
+        )
+        .await
+        .is_ok());
+
+        // Replaying any step fails
+        assert!(ensure_mcp_step_confirmed(
+            Some(&token),
+            McpApprovalStep::MergeTarget {
+                project_path: "/ws/projects/api".to_string(),
+                target_branch: "test".to_string(),
+                is_test_target: true,
+            },
+            String::new(),
+            String::new(),
+        )
+        .await
+        .is_err());
     }
 }
 
@@ -309,6 +807,7 @@ pub fn set_mcp_capability(capability_level: String) -> Result<(), String> {
         http_port: crate::http_server::configured_mcp_port(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         capability_level: "read".to_string(),
+        auth_token: crate::http_server::generate_mcp_auth_token(),
     });
     config.capability_level = level.to_string();
     save_mcp_config(&config)
