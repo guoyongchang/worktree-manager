@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -96,49 +97,184 @@ fn git_exe_name() -> &'static str {
     }
 }
 
-/// Directories searched for git, in priority order.
-fn git_search_dirs() -> Vec<PathBuf> {
+fn is_windows_drive_abs(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || path.starts_with(r"\\")
+}
+
+fn is_safe_search_dir(dir: &Path) -> bool {
+    let raw = dir.as_os_str().to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == "./"
+        || trimmed == r".\"
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    dir.is_absolute() || is_windows_drive_abs(trimmed)
+}
+
+fn push_sanitized_path_list(dirs: &mut Vec<PathBuf>, value: Option<&OsStr>) {
+    let Some(value) = value else { return };
+    for dir in std::env::split_paths(value) {
+        if is_safe_search_dir(&dir) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn join_windows_path(base: &str, suffix: &str) -> PathBuf {
+    let clean_base = base.trim().trim_end_matches(['\\', '/']);
+    let clean_suffix = suffix.trim_start_matches(['\\', '/']);
+    if cfg!(target_os = "windows") {
+        PathBuf::from(clean_base).join(clean_suffix)
+    } else {
+        PathBuf::from(format!(r"{}\{}", clean_base, clean_suffix))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_git_search_dirs(
+    program_files: Option<&OsStr>,
+    program_files_x86: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push_path_list = |value: Option<&str>| {
-        let Some(value) = value else { return };
-        for dir in std::env::split_paths(value) {
-            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+    let mut push_unique = |dir: PathBuf| {
+        if is_safe_search_dir(&dir) && !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     };
 
-    push_path_list(std::env::var("PATH").ok().as_deref());
-    #[cfg(not(target_os = "windows"))]
+    let pf = program_files
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_windows_drive_abs(s))
+        .unwrap_or(r"C:\Program Files");
+    push_unique(join_windows_path(pf, r"Git\cmd"));
+    push_unique(join_windows_path(pf, r"Git\bin"));
+
+    let pf86 = program_files_x86
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_windows_drive_abs(s))
+        .unwrap_or(r"C:\Program Files (x86)");
+    push_unique(join_windows_path(pf86, r"Git\cmd"));
+    push_unique(join_windows_path(pf86, r"Git\bin"));
+
+    if let Some(local) = local_app_data
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_windows_drive_abs(s))
     {
-        let user_env = get_user_env();
-        push_path_list(user_env.get("PATH").map(String::as_str));
+        push_unique(join_windows_path(local, r"Programs\Git\cmd"));
     }
 
-    let common = [
-        // Prefer real package-manager installs over the macOS xcrun shim.
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/opt/local/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from(r"C:\Program Files\Git\cmd"),
-        PathBuf::from(r"C:\Program Files\Git\bin"),
-        PathBuf::from(r"C:\Program Files (x86)\Git\cmd"),
-        PathBuf::from(r"C:\Program Files (x86)\Git\bin"),
-    ];
-    for dir in common {
-        if dir.exists() && !dirs.contains(&dir) {
-            dirs.push(dir);
+    if cfg!(target_os = "windows") {
+        push_sanitized_path_list(&mut dirs, path_env);
+    } else if let Some(path_str) = path_env.and_then(|v| v.to_str()) {
+        for raw_entry in path_str.split(';') {
+            let trimmed = raw_entry.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let dir = PathBuf::from(trimmed);
+            if is_safe_search_dir(&dir) && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join(r"Programs\Git\cmd");
-        if dir.exists() && !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
+
     dirs
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn resolve_windows_system_binary_with_root(
+    binary: &str,
+    system_root: Option<&OsStr>,
+) -> PathBuf {
+    let trimmed = binary.trim();
+    let base_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(trimmed);
+    let exe_name = if base_name.contains('.') {
+        base_name.to_string()
+    } else {
+        format!("{base_name}.exe")
+    };
+    let root = system_root
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_windows_drive_abs(s))
+        .unwrap_or(r"C:\Windows");
+    let clean_root = root.trim_end_matches(['\\', '/']);
+    if cfg!(target_os = "windows") {
+        PathBuf::from(clean_root).join("System32").join(exe_name)
+    } else {
+        PathBuf::from(format!(r"{}\System32\{}", clean_root, exe_name))
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub(crate) fn resolve_windows_system_binary(binary: &str) -> PathBuf {
+    let system_root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"));
+    resolve_windows_system_binary_with_root(binary, system_root.as_deref())
+}
+
+/// Directories searched for git, in priority order.
+fn git_search_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let pf = std::env::var_os("ProgramFiles").or_else(|| std::env::var_os("PROGRAMFILES"));
+        let pf86 =
+            std::env::var_os("ProgramFiles(x86)").or_else(|| std::env::var_os("PROGRAMFILES(X86)"));
+        let local = std::env::var_os("LocalAppData").or_else(|| std::env::var_os("LOCALAPPDATA"));
+        let path_env = std::env::var_os("PATH");
+        build_windows_git_search_dirs(
+            pf.as_deref(),
+            pf86.as_deref(),
+            local.as_deref(),
+            path_env.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        push_sanitized_path_list(&mut dirs, std::env::var_os("PATH").as_deref());
+        let user_env = get_user_env();
+        push_sanitized_path_list(
+            &mut dirs,
+            user_env.get("PATH").map(|s| OsStr::new(s.as_str())),
+        );
+
+        let common = [
+            // Prefer real package-manager installs over the macOS xcrun shim.
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/local/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ];
+        for dir in common {
+            if dir.exists() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
 }
 
 /// System git candidates found in PATH and common install locations.
@@ -338,17 +474,84 @@ pub(crate) fn truncate_log_text(text: &str, max_chars: usize) -> String {
 
 pub(crate) fn validate_git_ref_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty()
+        || name == "."
+        || name == "@"
         || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
         || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
         || name.ends_with(".lock")
         || name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         || name
             .chars()
             .any(|ch| matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || name.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg.starts_with('.')
+                || seg.ends_with('.')
+                || seg.ends_with(".lock")
+        })
     {
         return Err("无效的分支名".to_string());
     }
 
+    Ok(())
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validate that `value` is a single normal path component (e.g. project or worktree folder name).
+pub(crate) fn validate_single_normal_component(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.trim().is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(|ch| ch.is_control())
+        || has_windows_drive_prefix(value)
+    {
+        return Err(format!("{label}: '{value}'"));
+    }
+    let mut components = Path::new(value).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(format!("{label}: '{value}'"));
+    }
+    Ok(())
+}
+
+/// Validate that `value` is a relative path composed strictly of normal components.
+pub(crate) fn validate_relative_normal_path(value: &str, label: &str) -> Result<(), String> {
+    if value.trim().is_empty()
+        || value.starts_with('/')
+        || value.starts_with('\\')
+        || value.chars().any(|ch| ch.is_control())
+        || has_windows_drive_prefix(value)
+    {
+        return Err(format!("{label}: '{value}'"));
+    }
+    if value
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return Err(format!("{label}: '{value}'"));
+    }
+    let mut saw_normal = false;
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(_) => saw_normal = true,
+            _ => return Err(format!("{label}: '{value}'")),
+        }
+    }
+    if !saw_normal {
+        return Err(format!("{label}: '{value}'"));
+    }
     Ok(())
 }
 
@@ -521,6 +724,69 @@ pub(crate) fn run_command_with_timeout_quiet(
     run_command_with_timeout_inner(cmd, label, timeout, None, false)
 }
 
+#[cfg(windows)]
+struct ChildJobObject {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ChildJobObject {
+    fn create_and_assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // Do not enable kill-on-close limits on the job object: git background daemons such as
+        // `git fsmonitor--daemon` must survive after a normal git invocation exits.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() || job == INVALID_HANDLE_VALUE {
+            log::warn!(
+                "[git:job] CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        let guard = Self { handle: job };
+        let ok = unsafe { AssignProcessToJobObject(guard.handle, child.as_raw_handle() as _) };
+        if ok == 0 {
+            log::debug!(
+                "[git:job] AssignProcessToJobObject failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn terminate_child_and_job(child: &mut Child, #[cfg(windows)] job: Option<&ChildJobObject>) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.terminate();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_command_with_timeout_inner(
     cmd: &mut Command,
     label: &str,
@@ -569,14 +835,20 @@ fn run_command_with_timeout_inner(
             format!("Failed to spawn git command: {}", e)
         })?;
 
+    #[cfg(windows)]
+    let job = ChildJobObject::create_and_assign(&child);
+
     let stdout_reader = PipeReader::spawn("stdout", child.stdout.take());
     let stderr_reader = PipeReader::spawn("stderr", child.stderr.take());
     let deadline = start + timeout;
 
     loop {
         if is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_and_job(
+                &mut child,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
             drop(stdout_reader);
             let stderr = stderr_reader.collect(Instant::now() + PIPE_DRAIN_GRACE);
             log::info!(
@@ -591,8 +863,11 @@ fn run_command_with_timeout_inner(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_and_job(
+                &mut child,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
             drop(stdout_reader);
             let stderr = stderr_reader.collect(Instant::now() + PIPE_DRAIN_GRACE);
             log::error!(
@@ -645,8 +920,11 @@ fn run_command_with_timeout_inner(
             }
             Ok(None) => continue,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_and_job(
+                    &mut child,
+                    #[cfg(windows)]
+                    job.as_ref(),
+                );
                 drop(stdout_reader);
                 let stderr = stderr_reader.collect(Instant::now() + PIPE_DRAIN_GRACE);
                 log::error!(
@@ -873,26 +1151,105 @@ pub(crate) fn scan_dir_for_linkable_folders(
 }
 
 // Parse different repo URL formats
-pub(crate) fn parse_repo_url(url: &str) -> Result<String, String> {
-    let url = url.trim();
+pub(crate) fn parse_repo_url(raw_url: &str) -> Result<String, String> {
+    let url = raw_url.trim();
+    let reject = || Err(format!("Invalid repository URL format: {}", url));
+
+    if raw_url.chars().any(|ch| ch.is_control())
+        || url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return reject();
+    }
+
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("ext::")
+        || lower.contains("://ext::")
+        || lower.starts_with("file://")
+        || lower.starts_with("file:")
+    {
+        return reject();
+    }
+
+    // HTTPS / HTTP / SSH URL format
+    if url.contains("://") {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .or_else(|| url.strip_prefix("ssh://"));
+        let Some(after_scheme) = rest else {
+            return reject();
+        };
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_part = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if authority.is_empty()
+            || authority.starts_with('-')
+            || host_part.is_empty()
+            || host_part.starts_with('-')
+        {
+            return reject();
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return reject();
+        };
+        let Some(host) = parsed.host_str() else {
+            return reject();
+        };
+        if host.is_empty() || host.starts_with('-') || parsed.username().starts_with('-') {
+            return reject();
+        }
+        return Ok(url.to_string());
+    }
+
+    // SCP-style SSH format: git@github.com:owner/repo.git
+    if let Some(after_git_at) = url.strip_prefix("git@") {
+        let Some((host, repo_path)) = after_git_at.split_once(':') else {
+            return reject();
+        };
+        if host.is_empty()
+            || host.starts_with('-')
+            || host.contains('/')
+            || host.contains('\\')
+            || host.contains('@')
+            || host.contains('?')
+            || host.contains('#')
+            || repo_path.is_empty()
+            || repo_path.starts_with('-')
+            || repo_path.starts_with('/')
+            || repo_path.to_ascii_lowercase().starts_with("ext::")
+            || repo_path.split('/').any(|seg| seg == "..")
+        {
+            return reject();
+        }
+        return Ok(url.to_string());
+    }
 
     // GitHub shorthand: gh:owner/repo or owner/repo
-    if url.starts_with("gh:") || (!url.contains("://") && !url.starts_with("git@")) {
-        let repo = url.strip_prefix("gh:").unwrap_or(url);
-        return Ok(format!("https://github.com/{}.git", repo));
+    let shorthand = url.strip_prefix("gh:").unwrap_or(url);
+    let Some((owner, repo)) = shorthand.split_once('/') else {
+        return reject();
+    };
+    if repo.contains('/') {
+        return reject();
+    }
+    let is_valid_segment = |seg: &str| -> bool {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('-')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !is_valid_segment(owner) || !is_valid_segment(repo) {
+        return reject();
     }
 
-    // SSH format: git@github.com:owner/repo.git or ssh://git@host:port/path
-    if url.starts_with("git@") || url.starts_with("ssh://") {
-        return Ok(url.to_string());
-    }
-
-    // HTTPS format: https://github.com/owner/repo.git
-    if url.starts_with("https://") || url.starts_with("http://") {
-        return Ok(url.to_string());
-    }
-
-    Err(format!("Invalid repository URL format: {}", url))
+    Ok(format!("https://github.com/{}.git", shorthand))
 }
 
 /// Translate a raw `std::io::Error` into a user-friendly message.
@@ -1505,5 +1862,142 @@ mod tests {
         )
         .expect("new generation should not be cancelled");
         assert!(next_out.status.success());
+    }
+
+    #[test]
+    fn parse_repo_url_rejects_option_injection_dangerous_schemes_and_bad_shorthand() {
+        for bad in [
+            "",
+            "   ",
+            "owner/repo extra",
+            "owner/repo\n",
+            "owner/repo\0",
+            "-oProxyCommand=calc",
+            "--upload-pack=sh",
+            "git@-oProxyCommand=sh:owner/repo.git",
+            "git@github.com:-oProxyCommand=sh",
+            "git@github.com:/abs/repo.git",
+            "git@github.com:../escape.git",
+            "ssh://-oProxyCommand=sh/owner/repo.git",
+            "ssh://git@-oProxyCommand=sh/owner/repo.git",
+            "ssh://-u@github.com/owner/repo.git",
+            "https://-evil.com/owner/repo.git",
+            "https:///missing-host.git",
+            "ext::sh -c id",
+            "EXT::sh -c id",
+            "file:///tmp/repo",
+            "FILE:///tmp/repo",
+            "gh:../repo",
+            "gh:./repo",
+            "gh:owner/.",
+            "gh:owner/..",
+            "gh:-owner/repo",
+            "gh:owner/-repo",
+            "gh:owner/repo/extra",
+            "gh:owner/repo?x=1",
+            "../repo",
+            "not-a-url",
+            "alice@-host:repo",
+        ] {
+            assert!(
+                parse_repo_url(bad).is_err(),
+                "expected parse_repo_url({bad:?}) to reject"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_git_ref_name_rejects_additional_invalid_ref_forms() {
+        for bad in [
+            ".",
+            "@",
+            "/main",
+            "main/",
+            "feature//foo",
+            "main@{1}",
+            ".hidden",
+            "feature/.hidden",
+            "feature/sub.",
+        ] {
+            assert!(
+                validate_git_ref_name(bad).is_err(),
+                "expected validate_git_ref_name({bad:?}) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_single_normal_component_and_relative_path_reject_traversal() {
+        assert!(validate_single_normal_component("demo", "invalid").is_ok());
+        assert!(validate_single_normal_component(".env", "invalid").is_ok());
+        for bad in [
+            "", "   ", ".", "..", "a/b", r"a\b", "/abs", "C:foo", r"C:\foo", "a\0b",
+        ] {
+            assert!(
+                validate_single_normal_component(bad, "invalid").is_err(),
+                "expected single normal component rejection for {bad:?}"
+            );
+        }
+
+        assert!(validate_relative_normal_path("worktrees", "invalid").is_ok());
+        assert!(validate_relative_normal_path("apps/web/node_modules", "invalid").is_ok());
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret",
+            r"..\secret",
+            "a/../b",
+            "/etc",
+            r"\\server\share",
+            "C:foo",
+            r"C:\foo",
+            "a\0b",
+        ] {
+            assert!(
+                validate_relative_normal_path(bad, "invalid").is_err(),
+                "expected relative normal path rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_binary_resolution_prefers_standard_dirs_and_system32_and_skips_cwd() {
+        assert_eq!(
+            resolve_windows_system_binary_with_root("taskkill.exe", Some(OsStr::new(r"D:\Win"))),
+            PathBuf::from(r"D:\Win\System32\taskkill.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_binary_with_root("where", None),
+            PathBuf::from(r"C:\Windows\System32\where.exe")
+        );
+        assert_eq!(
+            resolve_windows_system_binary_with_root(r"..\evil.exe", Some(OsStr::new("relative"))),
+            PathBuf::from(r"C:\Windows\System32\evil.exe")
+        );
+
+        let dirs = build_windows_git_search_dirs(
+            Some(OsStr::new(r"C:\Program Files")),
+            Some(OsStr::new(r"C:\Program Files (x86)")),
+            Some(OsStr::new(r"C:\Users\dev\AppData\Local")),
+            Some(OsStr::new(r".;.\;relative;;D:\CustomGit\bin;C:\Tools")),
+        );
+        let as_strings: Vec<String> = dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            as_strings,
+            vec![
+                r"C:\Program Files\Git\cmd",
+                r"C:\Program Files\Git\bin",
+                r"C:\Program Files (x86)\Git\cmd",
+                r"C:\Program Files (x86)\Git\bin",
+                r"C:\Users\dev\AppData\Local\Programs\Git\cmd",
+                r"D:\CustomGit\bin",
+                r"C:\Tools",
+            ]
+        );
     }
 }

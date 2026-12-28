@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{get_window_workspace_config, save_workspace_config_internal};
@@ -6,7 +6,7 @@ use crate::git_ops;
 use crate::types::{CloneProjectRequest, ProjectConfig, SwitchBranchRequest};
 use crate::utils::{
     friendly_fs_error, git_command, mask_url_credentials, normalize_path, parse_repo_url,
-    validate_git_ref_name,
+    validate_git_ref_name, validate_relative_normal_path, validate_single_normal_component,
 };
 
 // ==================== Helper: spawn_blocking wrapper ====================
@@ -62,25 +62,23 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
     // client cannot escape the workspace (via `..`, absolute paths or drive prefixes) and
     // write files to arbitrary host locations.
     let trimmed_name = request.name.trim();
-    let mut components = Path::new(trimmed_name).components();
-    let is_single_component =
-        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
-    if trimmed_name.is_empty() || !is_single_component {
-        return Err(format!("Invalid project name: '{}'", request.name));
+    validate_single_normal_component(trimmed_name, "Invalid project name")?;
+    for folder in &request.linked_folders {
+        validate_relative_normal_path(folder, "Invalid linked folder path")?;
     }
 
     let (workspace_path, mut config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
 
     let projects_path = PathBuf::from(&workspace_path).join("projects");
-    let target_path = projects_path.join(&request.name);
+    let target_path = projects_path.join(trimmed_name);
 
     // Sanitize URL for logging (may contain tokens)
     let safe_url = mask_url_credentials(&request.repo_url);
 
     log::info!(
         "[git] Cloning project: name='{}', url='{}', target='{}', base_branch='{}'",
-        request.name,
+        trimmed_name,
         safe_url,
         target_path.display(),
         request.base_branch
@@ -90,10 +88,10 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
     if target_path.exists() {
         log::error!(
             "[git] Project '{}' already exists at {}",
-            request.name,
+            trimmed_name,
             target_path.display()
         );
-        return Err(format!("Project '{}' already exists", request.name));
+        return Err(format!("Project '{}' already exists", trimmed_name));
     }
 
     // Parse repo URL and convert to git-compatible format
@@ -102,7 +100,16 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
     // Step 1: Clone the repository
     log::info!("[git] Step 1/3: git clone to {}", target_path.display());
     let clone_output = git_command()
-        .args(["clone", &git_url, target_path.to_string_lossy().as_ref()])
+        .args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--",
+            &git_url,
+            target_path.to_string_lossy().as_ref(),
+        ])
         .output()
         .map_err(|e| format!("Failed to clone repository: {}", e))?;
 
@@ -117,7 +124,7 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
     // Step 2: Checkout base branch if not already on it
     log::info!("[git] Step 2/3: git checkout {}", request.base_branch);
     let checkout_output = git_command()
-        .args(["checkout", &request.base_branch])
+        .args(["checkout", &request.base_branch, "--"])
         .current_dir(&target_path)
         .output()
         .map_err(|e| format!("Failed to checkout base branch: {}", e))?;
@@ -137,10 +144,10 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
     // Step 3: Add project to config
     log::info!(
         "[git] Step 3/3: Adding project '{}' to workspace config",
-        request.name
+        trimmed_name
     );
     config.projects.push(ProjectConfig {
-        name: request.name.clone(),
+        name: trimmed_name.to_string(),
         base_branch: request.base_branch,
         test_branch: request.test_branch,
         merge_strategy: request.merge_strategy,
@@ -153,7 +160,7 @@ pub fn clone_project_impl(window_label: &str, request: CloneProjectRequest) -> R
 
     save_workspace_config_internal(&workspace_path, &config)?;
 
-    log::info!("[git] Successfully cloned project '{}'", request.name);
+    log::info!("[git] Successfully cloned project '{}'", trimmed_name);
     Ok(())
 }
 
@@ -251,6 +258,7 @@ pub fn add_existing_project_impl(
 ) -> Result<(), String> {
     validate_git_ref_name(&base_branch)?;
     validate_git_ref_name(&test_branch)?;
+    validate_single_normal_component(&name, "Invalid project name")?;
 
     let (workspace_path, mut config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
@@ -331,6 +339,7 @@ pub fn import_external_project_impl(
         .and_then(|n| n.to_str())
         .ok_or("Cannot determine folder name from path")?
         .to_string();
+    validate_single_normal_component(&folder_name, "Invalid project name")?;
 
     let projects_dir = PathBuf::from(&workspace_path).join("projects");
     let dest = projects_dir.join(&folder_name);
@@ -490,8 +499,10 @@ pub(crate) async fn import_external_project(
 }
 
 pub fn remove_project_from_config_impl(window_label: &str, name: String) -> Result<(), String> {
+    validate_single_normal_component(&name, "Invalid project name")?;
     let (workspace_path, mut config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     // Check that the project exists in config
     if !config.projects.iter().any(|p| p.name == name) {
@@ -1808,5 +1819,120 @@ mod tests {
         let invalid = sync_single_project_to_base(repo.path(), "demo", "bad..branch");
         assert_eq!(invalid.status, "failed");
         assert_eq!(invalid.message, "无效的分支名");
+    }
+
+    #[serial]
+    #[test]
+    fn clone_and_project_commands_reject_path_traversal_and_url_injection() {
+        let workspace = tempfile::tempdir().expect("create workspace");
+        std::fs::create_dir_all(workspace.path().join("projects")).expect("create projects dir");
+        let label = bind_workspace(workspace.path(), &workspace_config(vec![]));
+
+        for bad_name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            r"..\escape",
+            "a/b",
+            "C:foo",
+        ] {
+            let err = clone_project_impl(
+                &label,
+                CloneProjectRequest {
+                    name: bad_name.to_string(),
+                    repo_url: "https://github.com/owner/repo.git".to_string(),
+                    base_branch: "main".to_string(),
+                    test_branch: "test".to_string(),
+                    merge_strategy: "merge".to_string(),
+                    linked_folders: vec![],
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Invalid project name"),
+                "expected invalid project name for {bad_name:?}, got {err}"
+            );
+        }
+
+        for bad_folder in ["", ".", "../secret", r"..\secret", "/etc", r"C:\Windows"] {
+            let err = clone_project_impl(
+                &label,
+                CloneProjectRequest {
+                    name: "demo".to_string(),
+                    repo_url: "https://github.com/owner/repo.git".to_string(),
+                    base_branch: "main".to_string(),
+                    test_branch: "test".to_string(),
+                    merge_strategy: "merge".to_string(),
+                    linked_folders: vec![bad_folder.to_string()],
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Invalid linked folder path"),
+                "expected invalid linked folder path for {bad_folder:?}, got {err}"
+            );
+        }
+
+        for bad_url in [
+            "git@-oProxyCommand=calc:owner/repo.git",
+            "ssh://-oProxyCommand=calc/owner/repo.git",
+            "ext::sh -c id",
+            "gh:../repo",
+        ] {
+            let err = clone_project_impl(
+                &label,
+                CloneProjectRequest {
+                    name: "demo".to_string(),
+                    repo_url: bad_url.to_string(),
+                    base_branch: "main".to_string(),
+                    test_branch: "test".to_string(),
+                    merge_strategy: "merge".to_string(),
+                    linked_folders: vec![],
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("Invalid repository URL format:"),
+                "expected URL rejection for {bad_url:?}, got {err}"
+            );
+        }
+
+        // Verify trimmed_name is used when checking target_path.
+        std::fs::create_dir_all(workspace.path().join("projects").join("existing"))
+            .expect("create existing dir");
+        let existing_err = clone_project_impl(
+            &label,
+            CloneProjectRequest {
+                name: " existing ".to_string(),
+                repo_url: "https://github.com/owner/repo.git".to_string(),
+                base_branch: "main".to_string(),
+                test_branch: "test".to_string(),
+                merge_strategy: "merge".to_string(),
+                linked_folders: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(existing_err, "Project 'existing' already exists");
+
+        let add_err = add_existing_project_impl(
+            &label,
+            "../escape".to_string(),
+            "main".to_string(),
+            "test".to_string(),
+            "merge".to_string(),
+        )
+        .unwrap_err();
+        assert!(add_err.contains("Invalid project name"), "{add_err}");
+
+        let rm_err = remove_project_from_config_impl(&label, "../escape".to_string()).unwrap_err();
+        assert!(rm_err.contains("Invalid project name"), "{rm_err}");
+
+        let mut bad_cfg = workspace_config(vec![project_config("alpha", "main")]);
+        bad_cfg.worktrees_dir = "../outside".to_string();
+        let bad_label = bind_workspace(workspace.path(), &bad_cfg);
+        let cfg_err = remove_project_from_config_impl(&bad_label, "alpha".to_string()).unwrap_err();
+        assert!(cfg_err.contains("Invalid worktrees_dir"), "{cfg_err}");
     }
 }

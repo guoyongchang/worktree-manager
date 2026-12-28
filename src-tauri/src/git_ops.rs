@@ -10,8 +10,8 @@ use crate::config::get_effective_ipc_timeout_seconds;
 use crate::utils::{
     canonical_repo_key, git_cancel_generation, git_command, is_git_cancelled_since,
     mask_url_credentials, request_git_cancel, run_command_with_timeout_opts,
-    run_command_with_timeout_quiet, run_git_logged, truncate_log_text, GIT_CANCELLED,
-    GIT_CANCEL_POLL,
+    run_command_with_timeout_quiet, run_git_logged, truncate_log_text, validate_git_ref_name,
+    validate_relative_normal_path, GIT_CANCELLED, GIT_CANCEL_POLL,
 };
 fn is_cancelled_error(err: &str) -> bool {
     err == GIT_CANCELLED
@@ -829,35 +829,47 @@ fn get_worktree_info_for_branches_with(
     // Compute test/base/remote commit-graph stats via cached immutable (Oid, Oid) lookups.
     // Strict descendant check `graph_descendant_of(target, head)` equals `head != target && ahead == 0`.
     if let Some(head_oid) = head_oid {
-        if let Ok(test_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", test_branch)) {
-            if let Some(test_oid) = ref_commit_oid(&test_ref) {
-                if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, test_oid) {
-                    info.ahead_of_test = ahead;
-                    info.is_merged_to_test = head_oid != test_oid && ahead == 0;
+        if validate_git_ref_name(test_branch).is_ok() {
+            if let Ok(test_ref) =
+                repo.find_reference(&format!("refs/remotes/origin/{}", test_branch))
+            {
+                if let Some(test_oid) = ref_commit_oid(&test_ref) {
+                    if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, test_oid) {
+                        info.ahead_of_test = ahead;
+                        info.is_merged_to_test = head_oid != test_oid && ahead == 0;
+                    }
                 }
             }
         }
 
-        if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
-            if let Some(base_oid) = ref_commit_oid(&base_ref) {
-                if let Ok((ahead, behind)) = graph_ahead_behind_cached(&repo, head_oid, base_oid) {
-                    info.ahead_of_base = ahead;
-                    info.behind_base = behind;
-                    info.is_merged_to_base = head_oid != base_oid && ahead == 0;
+        if validate_git_ref_name(base_branch).is_ok() {
+            if let Ok(base_ref) =
+                repo.find_reference(&format!("refs/remotes/origin/{}", base_branch))
+            {
+                if let Some(base_oid) = ref_commit_oid(&base_ref) {
+                    if let Ok((ahead, behind)) =
+                        graph_ahead_behind_cached(&repo, head_oid, base_oid)
+                    {
+                        info.ahead_of_base = ahead;
+                        info.behind_base = behind;
+                        info.is_merged_to_base = head_oid != base_oid && ahead == 0;
+                    }
                 }
             }
         }
 
-        let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
-        if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
-            if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
-                if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
-                    info.unpushed_commits = ahead;
+        if validate_git_ref_name(&info.current_branch).is_ok() {
+            let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
+            if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
+                if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
+                    if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
+                        info.unpushed_commits = ahead;
+                    }
                 }
+            } else {
+                // Remote branch doesn't exist — reuse base ahead count instead of re-walking the graph.
+                info.unpushed_commits = info.ahead_of_base;
             }
-        } else {
-            // Remote branch doesn't exist — reuse base ahead count instead of re-walking the graph.
-            info.unpushed_commits = info.ahead_of_base;
         }
     }
 
@@ -910,27 +922,32 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
     }
 
     // Check if branch is pushed to remote (compare with origin/branch)
-    let remote_branch = format!("refs/remotes/origin/{}", status.branch_name);
-    if let Ok(head) = repo.head() {
-        if let Some(head_oid) = head.target() {
-            if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
-                if let Some(remote_oid) = remote_ref.target() {
-                    // Branch exists on remote, check how many commits ahead
-                    if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
-                        status.unpushed_commits = ahead;
-                        status.is_pushed = ahead == 0;
-                    }
-                }
-            } else {
-                // Remote branch doesn't exist, not pushed
-                status.is_pushed = false;
-                // Count commits from merge-base with origin/uat or origin/master
-                let base_ref = format!("refs/remotes/origin/{}", base_branch);
-                if let Ok(base_ref) = repo.find_reference(&base_ref) {
-                    if let Some(base_oid) = base_ref.target() {
-                        if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, base_oid)
+    if validate_git_ref_name(&status.branch_name).is_ok() {
+        let remote_branch = format!("refs/remotes/origin/{}", status.branch_name);
+        if let Ok(head) = repo.head() {
+            if let Some(head_oid) = head.target() {
+                if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
+                    if let Some(remote_oid) = remote_ref.target() {
+                        // Branch exists on remote, check how many commits ahead
+                        if let Ok((ahead, _)) =
+                            graph_ahead_behind_cached(&repo, head_oid, remote_oid)
                         {
                             status.unpushed_commits = ahead;
+                            status.is_pushed = ahead == 0;
+                        }
+                    }
+                } else if validate_git_ref_name(base_branch).is_ok() {
+                    // Remote branch doesn't exist, not pushed
+                    status.is_pushed = false;
+                    // Count commits from merge-base with origin/uat or origin/master
+                    let base_ref = format!("refs/remotes/origin/{}", base_branch);
+                    if let Ok(base_ref) = repo.find_reference(&base_ref) {
+                        if let Some(base_oid) = base_ref.target() {
+                            if let Ok((ahead, _)) =
+                                graph_ahead_behind_cached(&repo, head_oid, base_oid)
+                            {
+                                status.unpushed_commits = ahead;
+                            }
                         }
                     }
                 }
@@ -1053,12 +1070,12 @@ pub fn sync_with_base_branch(path: &Path, base_branch: &str) -> Result<String, S
     emit_git_progress(path, base_branch, "", "syncMerge");
     log::info!("[git] Step 2/2: git merge --no-edit origin/{}", base_branch);
     let mut merge_cmd = git_command();
-    merge_cmd
-        .arg("-C")
-        .arg(path)
-        .arg("merge")
-        .arg("--no-edit")
-        .arg(format!("origin/{}", base_branch));
+    merge_cmd.arg("-C").arg(path).args([
+        "merge",
+        "--no-edit",
+        "--",
+        &format!("origin/{}", base_branch),
+    ]);
     let merge_output = run_command_with_timeout_opts(
         &mut merge_cmd,
         "sync merge base branch",
@@ -1122,17 +1139,18 @@ pub fn push_to_remote(path: &Path) -> Result<String, String> {
     let current_branch = String::from_utf8_lossy(&branch_output.stdout)
         .trim()
         .to_string();
+    validate_git_ref_name(&current_branch)?;
 
     emit_git_progress(path, &current_branch, &current_branch, "pushRemote");
     let mut push_cmd = git_command();
-    push_cmd
-        .arg("-C")
-        .arg(path)
-        .arg("push")
-        .arg("-u")
-        .arg("origin")
-        .arg(&current_branch)
-        .arg("--no-verify");
+    push_cmd.arg("-C").arg(path).args([
+        "push",
+        "-u",
+        "origin",
+        "--no-verify",
+        "--",
+        &current_branch,
+    ]);
     let push_output = run_command_with_timeout_opts(
         &mut push_cmd,
         "push current branch",
@@ -1192,6 +1210,7 @@ pub fn pull_current_branch(path: &Path) -> Result<String, String> {
     let current_branch = String::from_utf8_lossy(&branch_output.stdout)
         .trim()
         .to_string();
+    validate_git_ref_name(&current_branch)?;
 
     emit_git_progress(path, &current_branch, &current_branch, "pull");
     log::info!("[git] Pulling branch '{}' from origin", current_branch);
@@ -1200,13 +1219,17 @@ pub fn pull_current_branch(path: &Path) -> Result<String, String> {
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .arg("-C")
         .arg(path)
-        .args(["-c", "protocol.version=2"])
-        .arg("pull")
-        .arg("--no-rebase")
-        .arg("--ff")
-        .arg("--no-edit")
-        .arg("origin")
-        .arg(&current_branch);
+        .args([
+            "-c",
+            "protocol.version=2",
+            "pull",
+            "--no-rebase",
+            "--ff",
+            "--no-edit",
+            "origin",
+            "--",
+            &current_branch,
+        ]);
     let pull_output = run_command_with_timeout_opts(
         &mut pull_cmd,
         "pull current branch",
@@ -1244,11 +1267,47 @@ pub fn pull_current_branch(path: &Path) -> Result<String, String> {
     ))
 }
 
+fn has_merge_in_progress(path: &Path) -> bool {
+    if let Ok(repo) = Repository::open(path) {
+        return matches!(repo.state(), git2::RepositoryState::Merge)
+            || repo.path().join("MERGE_HEAD").exists();
+    }
+    run_git_cleanup(
+        path,
+        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        "check merge head",
+    )
+    .map(|out| out.status.success())
+    .unwrap_or(false)
+}
+
+fn abort_in_progress_merge_if_needed(path: &Path, label: &str) {
+    if !has_merge_in_progress(path) {
+        return;
+    }
+    match run_git_cleanup(path, &["merge", "--abort"], label) {
+        Ok(out) if out.status.success() => {
+            log::info!("[git] {}: git merge --abort succeeded", label);
+        }
+        Ok(out) => {
+            log::warn!(
+                "[git] {}: git merge --abort failed: {}",
+                label,
+                mask_url_credentials(&String::from_utf8_lossy(&out.stderr))
+            );
+        }
+        Err(e) => {
+            log::warn!("[git] {}: git merge --abort error: {}", label, e);
+        }
+    }
+}
+
 /// Switch branch on a worktree/repo cleanly through the per-worktree FIFO queue with bounded timeouts.
-/// Fetch and post-checkout pull failures are logged as non-critical warnings (preserving existing
-/// behavior), except user cancellation which aborts immediately.
+/// Fetch failures are logged as non-critical warnings (preserving existing offline checkout behavior);
+/// post-checkout merge conflicts safely abort any in-progress merge and return an error.
+/// `branch == "HEAD"` detaches HEAD directly without fetching or merging.
 pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
-    crate::utils::validate_git_ref_name(branch)?;
+    validate_git_ref_name(branch)?;
     if !path.exists() {
         log::error!("[git] Project path does not exist: {}", path.display());
         return Err(format!("Project path does not exist: {}", path.display()));
@@ -1261,6 +1320,38 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
         path.display(),
         branch
     );
+
+    if branch == "HEAD" {
+        emit_git_progress(path, branch, "", "checkout");
+        log::info!("[git] Detaching HEAD directly: git checkout --detach HEAD");
+        let checkout_output = run_git_in_cancellable(
+            path,
+            &["checkout", "--detach", "HEAD"],
+            "switch branch detach head",
+            get_effective_ipc_timeout_seconds(),
+            cancel_gen,
+        )
+        .map_err(|e| {
+            if is_cancelled_error(&e) {
+                e
+            } else {
+                format!("Failed to checkout HEAD: {}", e)
+            }
+        })?;
+
+        if !checkout_output.status.success() {
+            let stderr = String::from_utf8_lossy(&checkout_output.stderr);
+            let stderr_for_log = mask_url_credentials(&stderr);
+            log::error!(
+                "[git] FAILED: git checkout --detach HEAD: {}",
+                stderr_for_log
+            );
+            return Err(format!("Failed to checkout HEAD: {}", stderr));
+        }
+
+        log::info!("[git] Successfully detached HEAD at '{}'", path.display());
+        return Ok(());
+    }
 
     // Step 1: Fetch only the target branch to avoid fetching hundreds of unrelated refs/tags.
     emit_git_progress(path, branch, "", "fetch");
@@ -1323,7 +1414,7 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
     log::info!("[git] Step 2/3: git checkout {}", branch);
     let checkout_output = run_git_in_cancellable(
         path,
-        &["checkout", branch],
+        &["checkout", branch, "--"],
         "switch branch checkout",
         get_effective_ipc_timeout_seconds(),
         cancel_gen,
@@ -1357,7 +1448,7 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
         merge_cmd
             .arg("-C")
             .arg(path)
-            .args(["merge", "--ff", "--no-edit", &remote_ref]);
+            .args(["merge", "--ff", "--no-edit", "--", &remote_ref]);
         match run_command_with_timeout_opts(
             &mut merge_cmd,
             "switch branch merge",
@@ -1368,18 +1459,34 @@ pub fn switch_branch(path: &Path, branch: &str) -> Result<(), String> {
                 log::info!("[git] Step 3/3: git merge {} succeeded", remote_ref);
             }
             Ok(out) => {
-                let stderr_for_log = mask_url_credentials(&String::from_utf8_lossy(&out.stderr));
-                log::warn!(
-                    "[git] Step 3/3: git merge failed (non-critical): {}",
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr_for_log = mask_url_credentials(&stderr);
+                log::error!(
+                    "[git] Step 3/3 FAILED: git merge {}: {}",
+                    remote_ref,
                     stderr_for_log
                 );
+                abort_in_progress_merge_if_needed(path, "switch branch merge abort");
+                let details = if stderr.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else if stdout.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    format!("{}\n{}", stderr.trim(), stdout.trim())
+                };
+                return Err(format!("Failed to merge {}: {}", remote_ref, details));
             }
-            Err(e) if is_cancelled_error(&e) => return Err(e),
             Err(e) => {
-                log::warn!(
-                    "[git] Step 3/3: git merge error (non-critical): {}",
+                abort_in_progress_merge_if_needed(path, "switch branch merge abort");
+                if is_cancelled_error(&e) {
+                    return Err(e);
+                }
+                log::error!(
+                    "[git] Step 3/3 FAILED: git merge error: {}",
                     mask_url_credentials(&e)
                 );
+                return Err(format!("Failed to merge {}: {}", remote_ref, e));
             }
         }
     } else {
@@ -1676,7 +1783,7 @@ fn fetch_merge_push_remote_target(
         log::info!("[{}] Step 3: git checkout --detach {}", label, remote_ref);
         let checkout = run_git_in_cancellable(
             path,
-            &["checkout", "--detach", &remote_ref],
+            &["checkout", "--detach", &remote_ref, "--"],
             &format!("{} checkout detach target", label),
             timeout_secs,
             cancel_gen,
@@ -1699,6 +1806,7 @@ fn fetch_merge_push_remote_target(
                 "--no-edit",
                 "-m",
                 &merge_message,
+                "--",
                 &feature_ref,
             ],
             &format!("{} merge current", label),
@@ -1752,7 +1860,7 @@ fn fetch_merge_push_remote_target(
         log::info!("[{}] Step 5: git push origin {}", label, push_refspec);
         let push = run_git_in_cancellable(
             path,
-            &["push", "origin", &push_refspec, "--no-verify"],
+            &["push", "origin", "--no-verify", "--", &push_refspec],
             &format!("{} push target", label),
             timeout_secs,
             cancel_gen,
@@ -1896,7 +2004,7 @@ fn sync_local_target_branch(path: &Path, target: &str, label: &str) -> Vec<Strin
 
         match run_git_cleanup(
             path,
-            &["branch", "-f", target, &remote_ref],
+            &["branch", "-f", "--", target, &remote_ref],
             &format!("{} force-update local target", label),
         ) {
             Ok(output) if output.status.success() => {
@@ -1959,9 +2067,13 @@ fn sync_local_target_branch(path: &Path, target: &str, label: &str) -> Vec<Strin
         let clean = wt_path.exists()
             && matches!(has_clean_tracked_tree(wt_path, &ff_label, None), Ok(true));
         let fast_forwarded = clean
-            && run_git_cleanup(wt_path, &["merge", "--ff-only", &remote_ref], &ff_label)
-                .map(|output| output.status.success())
-                .unwrap_or(false);
+            && run_git_cleanup(
+                wt_path,
+                &["merge", "--ff-only", "--", &remote_ref],
+                &ff_label,
+            )
+            .map(|output| output.status.success())
+            .unwrap_or(false);
         if fast_forwarded {
             log::info!(
                 "[{}] Step 6 OK: {} on {} fast-forwarded to origin/{}",
@@ -2045,6 +2157,7 @@ fn merge_current_branch_into_remote_target(
     log::info!("[{}] path={}, target={}", label, path.display(), target);
 
     let current_branch = current_branch_for_merge(path)?;
+    validate_git_ref_name(&current_branch)?;
     log::info!("[{}] current_branch={}", label, current_branch);
     validate_merge_source_branch(path, &current_branch, target)?;
 
@@ -2106,11 +2219,13 @@ fn merge_current_branch_into_remote_target(
 
 /// Merge current branch to test branch
 pub fn merge_to_test_branch(path: &Path, test_branch: &str) -> Result<String, String> {
+    validate_git_ref_name(test_branch)?;
     merge_current_branch_into_remote_target(path, test_branch, "merge-test")
 }
 
 /// Merge current branch to base branch
 pub fn merge_to_base_branch(path: &Path, base_branch: &str) -> Result<String, String> {
+    validate_git_ref_name(base_branch)?;
     merge_current_branch_into_remote_target(path, base_branch, "merge-base")
 }
 
@@ -2128,6 +2243,17 @@ pub fn get_branch_diff_stats(
         base_branch,
         test_branch
     );
+    if validate_git_ref_name(base_branch).is_err()
+        || test_branch.is_some_and(|t| validate_git_ref_name(t).is_err())
+    {
+        return BranchDiffStats {
+            ahead: 0,
+            behind: 0,
+            changed_files: 0,
+            unpushed_commits: 0,
+            ahead_of_test: 0,
+        };
+    }
     let repo = match Repository::open(path) {
         Ok(r) => r,
         Err(_) => {
@@ -2308,6 +2434,7 @@ pub fn create_pull_request(
     title: &str,
     body: &str,
 ) -> Result<String, String> {
+    validate_git_ref_name(base_branch)?;
     let queue_guard = acquire_worktree_git_queue(path, "创建 PR/MR", base_branch)?;
     let cancel_gen = queue_guard.cancel_gen();
 
@@ -2322,18 +2449,20 @@ pub fn create_pull_request(
     let platform = detect_git_platform(path)?;
     log::info!("[git] Detected platform: {:?}", platform);
 
+    let current_branch = get_current_branch_inner(path)?;
+    validate_git_ref_name(&current_branch)?;
+
     match platform {
         GitPlatform::GitHub => {
             // Helper: build compare URL for browser-based PR creation
             let build_compare_url = || -> Option<String> {
                 let remote_url = get_remote_origin_url(path).ok()?;
                 let web_url = remote_url_to_web_url(&remote_url)?;
-                let head = get_current_branch_inner(path).ok()?;
                 Some(format!(
                     "{}/compare/{}...{}?expand=1&title={}&body={}",
                     web_url,
                     urlencoding::encode(base_branch),
-                    urlencoding::encode(&head),
+                    urlencoding::encode(&current_branch),
                     urlencoding::encode(title),
                     urlencoding::encode(body)
                 ))
@@ -2415,7 +2544,6 @@ pub fn create_pull_request(
         }
         GitPlatform::GitLab => {
             log::info!("[git] Creating GitLab MR");
-            let current_branch = get_current_branch_inner(path)?;
 
             // Helper: build browser URL for GitLab MR creation
             let build_mr_browser_url = || -> Option<String> {
@@ -2441,19 +2569,22 @@ pub fn create_pull_request(
             push_cmd
                 .arg("-C")
                 .arg(path)
-                .arg("push")
-                .arg("-u")
-                .arg("origin")
-                .arg(&current_branch)
-                .arg("--no-verify")
-                .arg("-o")
-                .arg("merge_request.create")
+                .args([
+                    "push",
+                    "-u",
+                    "origin",
+                    "--no-verify",
+                    "-o",
+                    "merge_request.create",
+                ])
                 .arg("-o")
                 .arg(format!("merge_request.target={}", base_branch))
                 .arg("-o")
                 .arg(format!("merge_request.title={}", title))
                 .arg("-o")
-                .arg(format!("merge_request.description={}", body));
+                .arg(format!("merge_request.description={}", body))
+                .arg("--")
+                .arg(&current_branch);
             let push_output = run_command_with_timeout_opts(
                 &mut push_cmd,
                 "create pull request gitlab push",
@@ -2522,11 +2653,14 @@ fn canonicalize_fetch_key(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn resolve_git_common_dir(path: &Path) -> PathBuf {
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--git-common-dir"])
-        .output();
+    if let Ok(repo) = Repository::open(path) {
+        return canonicalize_fetch_key(repo.commondir());
+    }
+    let output = crate::utils::run_git_command_with_timeout_secs(
+        &["rev-parse", "--git-common-dir"],
+        &path.to_string_lossy(),
+        10,
+    );
     let raw = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => return canonicalize_fetch_key(path),
@@ -2627,6 +2761,7 @@ fn fetch_remote_unlocked(path: &Path, cancel_gen: u64) -> Result<(), String> {
 }
 /// Check if a remote branch exists
 pub fn check_remote_branch_exists(path: &Path, branch_name: &str) -> Result<bool, String> {
+    validate_git_ref_name(branch_name)?;
     log::debug!(
         "[git] Checking remote branch exists: path={}, branch=origin/{}",
         path.display(),
@@ -3005,17 +3140,8 @@ pub fn get_file_diff(path: &Path, file_path: &str) -> Result<FileDiff, String> {
     // surface. Constrain the read to within the repository so a remote client cannot exfiltrate
     // arbitrary host files (e.g. /etc/passwd, ~/.ssh/id_rsa, .env) via an absolute path or `..`
     // traversal. Note `Path::join` silently discards the base when the arg is absolute.
-    let rel = Path::new(file_path);
-    if rel.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    }) {
-        return Err("Invalid file path".to_string());
-    }
+    validate_relative_normal_path(file_path, "Invalid file path")
+        .map_err(|_| "Invalid file path".to_string())?;
 
     let full_path = path.join(file_path);
 
@@ -3033,7 +3159,7 @@ pub fn get_file_diff(path: &Path, file_path: &str) -> Result<FileDiff, String> {
     let old_output = git_command()
         .arg("-C")
         .arg(path)
-        .args(["show", &format!("HEAD:{}", file_path)])
+        .args(["show", &format!("HEAD:{}", file_path), "--"])
         .output();
 
     let old_content = match old_output {
@@ -4857,5 +4983,140 @@ mod tests {
 
         assert_eq!(git_output(path, &["branch", "--show-current"]), "main");
         assert!(path.join("remote-update.txt").exists());
+    }
+
+    #[serial]
+    #[test]
+    fn switch_branch_head_detaches_without_fetch_or_merge() {
+        let repo = make_test_repo();
+        let path = repo.path();
+        let feature_sha = git_output(path, &["rev-parse", "HEAD"]);
+        // Break origin so any fetch attempt would fail if executed.
+        run_git(
+            path,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://127.0.0.1:1/unreachable.git",
+            ],
+        );
+
+        switch_branch(path, "HEAD").expect("switch_branch(\"HEAD\") should detach cleanly");
+
+        assert_eq!(
+            git_output(path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "HEAD"
+        );
+        assert_eq!(git_output(path, &["rev-parse", "HEAD"]), feature_sha);
+    }
+
+    #[serial]
+    #[test]
+    fn switch_branch_conflict_aborts_merge_and_returns_error() {
+        let repo = make_test_repo();
+        let path = repo.path();
+        let origin_dir = path.join(".git").join("origin.git");
+
+        // Advance `main` on origin with a conflicting README edit.
+        let other = tempfile::tempdir().expect("create other clone");
+        run_git(
+            other.path(),
+            &["clone", origin_dir.to_str().unwrap(), "clone"],
+        );
+        let clone_path = other.path().join("clone");
+        run_git(&clone_path, &["config", "user.email", "other@example.com"]);
+        run_git(&clone_path, &["config", "user.name", "Other User"]);
+        run_git(&clone_path, &["checkout", "main"]);
+        std::fs::write(clone_path.join("README.md"), "remote conflicting line\n")
+            .expect("write remote conflict");
+        run_git(&clone_path, &["add", "README.md"]);
+        run_git(&clone_path, &["commit", "-m", "remote main conflict"]);
+        run_git(&clone_path, &["push", "origin", "main"]);
+
+        // Make a diverging local commit on `main` touching the same file, then return to feature/demo.
+        run_git(path, &["checkout", "main"]);
+        std::fs::write(path.join("README.md"), "local conflicting line\n")
+            .expect("write local conflict");
+        run_git(path, &["add", "README.md"]);
+        run_git(path, &["commit", "-m", "local main conflict"]);
+        run_git(path, &["checkout", "feature/demo"]);
+
+        let err = switch_branch(path, "main").unwrap_err();
+        assert!(err.contains("Failed to merge"), "{err}");
+        assert!(
+            !has_merge_in_progress(path),
+            "worktree must not be left in half-merged state"
+        );
+        assert!(
+            git_output(path, &["status", "--porcelain"]).is_empty(),
+            "conflicted files must be cleaned up by git merge --abort"
+        );
+        assert_eq!(git_output(path, &["branch", "--show-current"]), "main");
+    }
+
+    #[serial]
+    #[test]
+    fn resolve_git_common_dir_handles_main_repo_linked_worktree_and_non_git() {
+        let repo = make_test_repo();
+        let main_path = repo.path();
+        let wt_root = tempfile::tempdir().expect("create worktree parent");
+        let wt_path = wt_root.path().join("linked-wt");
+        run_git(
+            main_path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                wt_path.to_str().unwrap(),
+                "main",
+            ],
+        );
+
+        let expected = std::fs::canonicalize(main_path.join(".git")).expect("canonical .git");
+        assert_eq!(resolve_git_common_dir(main_path), expected);
+        assert_eq!(resolve_git_common_dir(&wt_path), expected);
+
+        let non_git = tempfile::tempdir().expect("create non-git dir");
+        let expected_non_git =
+            std::fs::canonicalize(non_git.path()).expect("canonical non-git dir");
+        assert_eq!(resolve_git_common_dir(non_git.path()), expected_non_git);
+    }
+
+    #[serial]
+    #[test]
+    fn git_ops_ref_and_path_validation_rejects_invalid_inputs() {
+        let repo = make_test_repo();
+        let path = repo.path();
+
+        assert_eq!(
+            create_pull_request(path, "-bad", "title", "body").unwrap_err(),
+            "无效的分支名"
+        );
+        assert_eq!(
+            check_remote_branch_exists(path, "-bad").unwrap_err(),
+            "无效的分支名"
+        );
+        assert_eq!(
+            merge_to_test_branch(path, "-bad").unwrap_err(),
+            "无效的分支名"
+        );
+        assert_eq!(
+            merge_to_base_branch(path, "bad..branch").unwrap_err(),
+            "无效的分支名"
+        );
+
+        let stats = get_branch_diff_stats(path, "-bad", Some("test"));
+        assert_eq!(stats.ahead, 0);
+        assert_eq!(stats.behind, 0);
+
+        for bad_file in ["", ".", "..", r"..\secret", "C:foo"] {
+            assert_eq!(
+                get_file_diff(path, bad_file).unwrap_err(),
+                "Invalid file path",
+                "expected get_file_diff({bad_file:?}) to fail"
+            );
+        }
     }
 }

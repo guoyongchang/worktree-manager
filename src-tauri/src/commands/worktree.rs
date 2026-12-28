@@ -20,13 +20,189 @@ use crate::types::{
 use crate::utils::{
     friendly_fs_error, git_command, mask_url_credentials, normalize_path,
     run_git_command_with_timeout, run_git_command_with_timeout_secs, scan_dir_for_linkable_folders,
-    validate_git_ref_name,
+    validate_git_ref_name, validate_relative_normal_path, validate_single_normal_component,
 };
+
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(any(windows, test))]
+const MAX_REPARSE_DATA_BUFFER_SIZE: usize = 16384;
+#[cfg(any(windows, test))]
+const REPARSE_PATH_BUFFER_U16_CAP: usize = (MAX_REPARSE_DATA_BUFFER_SIZE - 16) / 2;
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+struct JunctionReparseBuffer {
+    reparse_tag: u32,
+    reparse_data_length: u16,
+    reserved: u16,
+    substitute_name_offset: u16,
+    substitute_name_length: u16,
+    print_name_offset: u16,
+    print_name_length: u16,
+    path_buffer: [u16; REPARSE_PATH_BUFFER_U16_CAP],
+}
+
+#[cfg(any(windows, test))]
+fn format_junction_targets(resolved: &std::path::Path) -> std::io::Result<(String, String)> {
+    let raw = resolved.to_string_lossy().replace('/', "\\");
+    let (print_raw, is_unc) = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        (format!(r"\\{}", rest), true)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        (rest.to_string(), rest.starts_with(r"\\"))
+    } else if raw.starts_with(r"\\") {
+        (raw, true)
+    } else {
+        (raw, false)
+    };
+
+    let bytes = print_raw.as_bytes();
+    let is_drive_root = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && print_raw[2..].trim_matches('\\').is_empty();
+    let print_target = if is_drive_root {
+        format!(r"{}:\", print_raw.chars().next().unwrap())
+    } else {
+        print_raw.trim_end_matches('\\').to_string()
+    };
+
+    if print_target.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid junction target path",
+        ));
+    }
+
+    let subst_target = if is_unc {
+        let without_slashes = print_target.trim_start_matches('\\');
+        format!(r"\??\UNC\{}", without_slashes)
+    } else {
+        format!(r"\??\{}", print_target)
+    };
+
+    Ok((subst_target, print_target))
+}
+
+#[cfg(any(windows, test))]
+fn build_junction_reparse_buffer(
+    subst_target: &str,
+    print_target: &str,
+) -> std::io::Result<(Box<JunctionReparseBuffer>, u32)> {
+    let subst_units: Vec<u16> = subst_target.encode_utf16().collect();
+    let print_units: Vec<u16> = print_target.encode_utf16().collect();
+    let total_units = subst_units.len() + 1 + print_units.len() + 1;
+    let path_bytes = total_units * 2;
+    let total_bytes = 16 + path_bytes;
+    if total_bytes > MAX_REPARSE_DATA_BUFFER_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Junction target path exceeds MAXIMUM_REPARSE_DATA_BUFFER_SIZE",
+        ));
+    }
+
+    let subst_bytes = (subst_units.len() * 2) as u16;
+    let print_offset = ((subst_units.len() + 1) * 2) as u16;
+    let print_bytes = (print_units.len() * 2) as u16;
+
+    let mut buf = Box::new(JunctionReparseBuffer {
+        reparse_tag: IO_REPARSE_TAG_MOUNT_POINT,
+        reparse_data_length: (8 + path_bytes) as u16,
+        reserved: 0,
+        substitute_name_offset: 0,
+        substitute_name_length: subst_bytes,
+        print_name_offset: print_offset,
+        print_name_length: print_bytes,
+        path_buffer: [0; REPARSE_PATH_BUFFER_U16_CAP],
+    });
+    buf.path_buffer[..subst_units.len()].copy_from_slice(&subst_units);
+    buf.path_buffer[subst_units.len()] = 0;
+    let print_start = subst_units.len() + 1;
+    buf.path_buffer[print_start..print_start + print_units.len()].copy_from_slice(&print_units);
+    buf.path_buffer[print_start + print_units.len()] = 0;
+
+    Ok((buf, total_bytes as u32))
+}
+
+#[cfg(windows)]
+fn create_ntfs_junction(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let resolved = match std::fs::canonicalize(src) {
+        Ok(p) => p,
+        Err(_) if src.is_absolute() => src.to_path_buf(),
+        Err(_) => std::env::current_dir()?.join(src),
+    };
+    let (subst_target, print_target) = format_junction_targets(&resolved)?;
+    let (reparse_buf, total_bytes) = build_junction_reparse_buffer(&subst_target, &print_target)?;
+
+    std::fs::create_dir(dst)?;
+    let result = (|| -> std::io::Result<()> {
+        let dst_wide = wide_string(dst.as_os_str());
+        let handle = unsafe {
+            CreateFileW(
+                dst_wide.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_SET_REPARSE_POINT,
+                (&*reparse_buf as *const JunctionReparseBuffer).cast(),
+                total_bytes,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_dir(dst);
+    }
+    result
+}
 
 /// Cross-platform symlink creation.
 /// On Unix: uses std::os::unix::fs::symlink.
-/// On Windows: uses symlink_dir for directories, symlink_file for files.
-///             Falls back to junction for directories if symlink fails (no admin/dev mode).
+/// On Windows: uses symlink_dir for directories (falling back to native Win32 NTFS Junction),
+/// and symlink_file for files (falling back to hard_link).
 pub(crate) fn create_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -35,31 +211,15 @@ pub(crate) fn create_symlink(src: &std::path::Path, dst: &std::path::Path) -> st
     #[cfg(windows)]
     {
         if src.is_dir() {
-            // Try symlink_dir first (requires admin or developer mode)
             match std::os::windows::fs::symlink_dir(src, dst) {
                 Ok(()) => Ok(()),
-                Err(_) => {
-                    // Fallback: use junction (works without admin rights)
-                    let status = std::process::Command::new("cmd")
-                        .args(["/c", "mklink", "/J"])
-                        .arg(dst.as_os_str())
-                        .arg(src.as_os_str())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map_err(std::io::Error::other)?;
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "Failed to create junction",
-                        ))
-                    }
-                }
+                Err(_) => create_ntfs_junction(src, dst),
             }
         } else {
-            std::os::windows::fs::symlink_file(src, dst)
+            match std::os::windows::fs::symlink_file(src, dst) {
+                Ok(()) => Ok(()),
+                Err(_) => std::fs::hard_link(src, dst),
+            }
         }
     }
 }
@@ -533,12 +693,12 @@ pub fn terminate_worktree_locking_process_impl(
     pid: u32,
     process_start_time: String,
 ) -> Result<(), String> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err("Invalid worktree name".to_string());
-    }
+    validate_single_normal_component(&name, "Invalid worktree name")
+        .map_err(|_| "Invalid worktree name".to_string())?;
 
     let (workspace_path, config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let worktree_path = PathBuf::from(&workspace_path)
         .join(&config.worktrees_dir)
@@ -590,6 +750,7 @@ pub fn list_worktrees_impl(
     let start = std::time::Instant::now();
     let (workspace_path, config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let worktrees_path = PathBuf::from(&workspace_path).join(&config.worktrees_dir);
 
@@ -609,6 +770,7 @@ pub fn list_worktrees_shell_impl(
     let start = std::time::Instant::now();
     let (workspace_path, config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let worktrees_path = PathBuf::from(&workspace_path).join(&config.worktrees_dir);
 
@@ -631,6 +793,7 @@ pub(crate) async fn list_worktrees(
     let shell_only = skip_git_status.unwrap_or(false);
     if let Some(path) = workspace_path {
         let config = crate::config::load_workspace_config(&path);
+        validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
         tokio::task::spawn_blocking(move || {
             let worktrees_path = std::path::PathBuf::from(&path).join(&config.worktrees_dir);
             if !worktrees_path.exists() {
@@ -663,6 +826,7 @@ pub fn update_worktree_color_impl(
     worktree_name: String,
     color: Option<crate::types::WorktreeColor>,
 ) -> Result<(), String> {
+    validate_single_normal_component(&worktree_name, "Invalid worktree name")?;
     let (_workspace_path, mut config) =
         crate::config::get_window_workspace_config(window_label).ok_or("No workspace selected")?;
 
@@ -681,6 +845,7 @@ pub(crate) async fn update_worktree_color(
     color: Option<crate::types::WorktreeColor>,
     workspace_path: Option<String>,
 ) -> Result<(), String> {
+    validate_single_normal_component(&worktree_name, "Invalid worktree name")?;
     if let Some(path) = workspace_path {
         let mut config = crate::config::load_workspace_config(&path);
         match color {
@@ -1003,7 +1168,10 @@ fn get_main_workspace_status_by_path(
     let jobs: Vec<&ProjectConfig> = config
         .projects
         .iter()
-        .filter(|proj| projects_path.join(&proj.name).exists())
+        .filter(|proj| {
+            validate_single_normal_component(&proj.name, "Invalid project name").is_ok()
+                && projects_path.join(&proj.name).exists()
+        })
         .collect();
 
     let projects = par_map(jobs, |proj_config| {
@@ -1079,6 +1247,10 @@ fn setup_project_worktree(
 ) -> Result<(), String> {
     validate_git_ref_name(worktree_name)?;
     validate_git_ref_name(&proj_req.base_branch)?;
+    validate_single_normal_component(&proj_req.name, "Invalid project name")?;
+    for folder_name in &proj_config.linked_folders {
+        validate_relative_normal_path(folder_name, "Invalid linked folder path")?;
+    }
 
     let main_proj_path = root.join("projects").join(&proj_req.name);
     let wt_proj_path = worktree_path.join("projects").join(&proj_req.name);
@@ -1117,6 +1289,7 @@ fn setup_project_worktree(
                 main_proj_path.to_string_lossy().as_ref(),
                 "branch",
                 "--list",
+                "--",
                 worktree_name,
             ])
             .output()
@@ -1160,6 +1333,7 @@ fn setup_project_worktree(
                 main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
+                "--",
                 wt_proj_path.to_string_lossy().as_ref(),
                 worktree_name,
             ])
@@ -1180,6 +1354,7 @@ fn setup_project_worktree(
                 "--track",
                 "-b",
                 worktree_name,
+                "--",
                 wt_proj_path.to_string_lossy().as_ref(),
                 &format!("origin/{}", worktree_name),
             ])
@@ -1198,9 +1373,10 @@ fn setup_project_worktree(
                 main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
-                wt_proj_path.to_string_lossy().as_ref(),
                 "-b",
                 worktree_name,
+                "--",
+                wt_proj_path.to_string_lossy().as_ref(),
                 &format!("origin/{}", proj_req.base_branch),
             ])
             .output()
@@ -1234,7 +1410,7 @@ fn setup_project_worktree(
             worktree_name
         );
         let push_output = run_git_command_with_timeout(
-            &["push", "-u", "origin", worktree_name, "--no-verify"],
+            &["push", "-u", "origin", "--no-verify", "--", worktree_name],
             wt_proj_path.to_string_lossy().as_ref(),
         );
 
@@ -1295,6 +1471,7 @@ fn setup_project_worktree(
                         "rm",
                         "--cached",
                         "-r",
+                        "--",
                         folder_name,
                     ])
                     .output()
@@ -1313,6 +1490,8 @@ fn write_worktree_local(
     folder_name: &str,
     display_name: Option<&str>,
 ) -> Result<(), String> {
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
+    validate_single_normal_component(folder_name, "Invalid worktree folder name")?;
     let root = PathBuf::from(workspace_path);
     let worktree_path = root.join(&config.worktrees_dir).join(folder_name);
     let projects_dir = worktree_path.join("projects");
@@ -1360,6 +1539,17 @@ fn write_worktree_local(
         .map_err(|e| friendly_fs_error("无法写入 .worktree.local.json", &e))
 }
 
+fn validate_workspace_linked_paths(config: &crate::types::WorkspaceConfig) -> Result<(), String> {
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
+    for item in &config.linked_workspace_items {
+        validate_relative_normal_path(item, "Invalid linked workspace item")?;
+    }
+    for item in &config.vault_linked_workspace_items {
+        validate_relative_normal_path(item, "Invalid vault linked workspace item")?;
+    }
+    Ok(())
+}
+
 pub fn create_worktree_impl(
     window_label: &str,
     request: CreateWorktreeRequest,
@@ -1376,8 +1566,12 @@ pub fn create_worktree_with_options(
     // 目录名同样必须校验：folder_name 会拼进磁盘路径，未校验则 `../` 可逃逸出 worktrees 目录。
     if let Some(folder) = &request.folder_name {
         validate_git_ref_name(folder)?;
+        validate_single_normal_component(folder, "Invalid worktree folder name")?;
     }
+    let actual_folder_name = request.folder_name.as_deref().unwrap_or(&request.name);
+    validate_single_normal_component(actual_folder_name, "Invalid worktree name")?;
     for project in &request.projects {
+        validate_single_normal_component(&project.name, "Invalid project name")?;
         validate_git_ref_name(&project.base_branch)?;
     }
 
@@ -1392,11 +1586,10 @@ pub fn create_worktree_with_options(
     )?;
     // 锁内读取最新配置。
     let config = crate::config::load_workspace_config(&workspace_path);
+    validate_workspace_linked_paths(&config)?;
 
     let root = PathBuf::from(&workspace_path);
 
-    // Use folder_name for the directory if provided, otherwise use name
-    let actual_folder_name = request.folder_name.as_deref().unwrap_or(&request.name);
     let worktree_path = root.join(&config.worktrees_dir).join(actual_folder_name);
 
     let project_count = request.projects.len();
@@ -1471,6 +1664,11 @@ pub fn create_worktree_with_options(
                 })
         })
         .collect();
+    for proj_config in &proj_configs {
+        for folder in &proj_config.linked_folders {
+            validate_relative_normal_path(folder, "Invalid linked folder path")?;
+        }
+    }
 
     // Use scoped threads for parallel execution
     let errors: Vec<String> = std::thread::scope(|s| {
@@ -1565,6 +1763,7 @@ pub(crate) async fn create_worktree(
 /// destructive (`git worktree remove`, directory deletion, `git branch -D`) lives in
 /// `delete_archived_worktree_impl`.
 pub fn archive_worktree_impl(window_label: &str, name: String) -> Result<(), String> {
+    validate_single_normal_component(&name, "Invalid worktree name")?;
     let workspace_path =
         crate::config::get_window_workspace_path(window_label).ok_or("No workspace selected")?;
 
@@ -1576,6 +1775,7 @@ pub fn archive_worktree_impl(window_label: &str, name: String) -> Result<(), Str
     )?;
     // 锁内读取最新配置，防止并发生命周期操作之间丢更新。
     let config = crate::config::load_workspace_config(&workspace_path);
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let root = PathBuf::from(&workspace_path);
     let worktree_path = root.join(&config.worktrees_dir).join(&name);
@@ -1630,8 +1830,10 @@ pub fn check_worktree_status_impl(
     window_label: &str,
     name: String,
 ) -> Result<WorktreeArchiveStatus, String> {
+    validate_single_normal_component(&name, "Invalid worktree name")?;
     let (workspace_path, config) =
         get_window_workspace_config(window_label).ok_or("No workspace selected")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let root = PathBuf::from(&workspace_path);
     let worktree_path = root.join(&config.worktrees_dir).join(&name);
@@ -1672,6 +1874,7 @@ pub fn check_worktree_status_impl(
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
+            validate_single_normal_component(&proj_name, "Invalid project name")?;
             let base_branch = config
                 .projects
                 .iter()
@@ -1750,6 +1953,9 @@ fn restore_project_links(
         return;
     };
     for folder_name in &proj_config.linked_folders {
+        if validate_relative_normal_path(folder_name, "Invalid linked folder path").is_err() {
+            continue;
+        }
         let main_folder = main_proj_path.join(folder_name);
         let wt_folder = wt_proj_path.join(folder_name);
 
@@ -1763,6 +1969,9 @@ fn restore_project_links(
 /// Purely local (no fetch / push): restore must never wait on the network or a credential
 /// prompt. When the ref is missing the upstream is left for the first `git push -u`.
 fn set_local_upstream(wt_dir: &str, proj_name: &str, branch_name: &str) {
+    if validate_git_ref_name(branch_name).is_err() {
+        return;
+    }
     let remote_ref = format!("refs/remotes/origin/{}", branch_name);
     let remote_exists = matches!(
         run_git_command_with_timeout_secs(
@@ -1783,7 +1992,7 @@ fn set_local_upstream(wt_dir: &str, proj_name: &str, branch_name: &str) {
 
     let upstream_arg = format!("--set-upstream-to=origin/{}", branch_name);
     match run_git_command_with_timeout_secs(
-        &["branch", &upstream_arg, branch_name],
+        &["branch", &upstream_arg, "--", branch_name],
         wt_dir,
         RESTORE_GIT_QUERY_TIMEOUT_SECS,
     ) {
@@ -1881,7 +2090,7 @@ fn restore_project_worktree(
 
     // Step B: does the branch exist locally?
     let branch_exists = match run_git_command_with_timeout_secs(
-        &["branch", "--list", branch_name],
+        &["branch", "--list", "--", branch_name],
         &main_dir,
         RESTORE_GIT_QUERY_TIMEOUT_SECS,
     ) {
@@ -1953,7 +2162,7 @@ fn restore_project_worktree(
             branch_name
         );
         run_git_command_with_timeout_secs(
-            &["worktree", "add", &wt_dir, branch_name],
+            &["worktree", "add", "--", &wt_dir, branch_name],
             &main_dir,
             RESTORE_WORKTREE_ADD_TIMEOUT_SECS,
         )
@@ -1989,10 +2198,11 @@ fn restore_project_worktree(
             &[
                 "worktree",
                 "add",
-                &wt_dir,
                 "-b",
                 branch_name,
                 "--no-track",
+                "--",
+                &wt_dir,
                 &base_ref,
             ],
             &main_dir,
@@ -2043,6 +2253,7 @@ fn restore_project_worktree(
 
 pub fn restore_worktree_impl(window_label: &str, name: String) -> Result<(), String> {
     validate_git_ref_name(&name)?;
+    validate_single_normal_component(&name, "Invalid worktree name")?;
 
     let workspace_path =
         crate::config::get_window_workspace_path(window_label).ok_or("No workspace selected")?;
@@ -2056,6 +2267,12 @@ pub fn restore_worktree_impl(window_label: &str, name: String) -> Result<(), Str
     )?;
     // 锁内读取最新配置，防止并发丢更新。
     let config = crate::config::load_workspace_config(&workspace_path);
+    validate_workspace_linked_paths(&config)?;
+    for proj in &config.projects {
+        for folder in &proj.linked_folders {
+            validate_relative_normal_path(folder, "Invalid linked folder path")?;
+        }
+    }
 
     let root = PathBuf::from(&workspace_path);
     let worktree_path = root.join(&config.worktrees_dir).join(&name);
@@ -2103,6 +2320,7 @@ pub fn restore_worktree_impl(window_label: &str, name: String) -> Result<(), Str
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_string();
+                validate_single_normal_component(&proj_name, "Invalid project name")?;
 
                 let main_proj_path = root.join("projects").join(&proj_name);
                 if !main_proj_path.exists() {
@@ -2223,6 +2441,7 @@ pub fn delete_archived_worktree_in_workspace(
     workspace_path: &str,
     name: String,
 ) -> Result<(), String> {
+    validate_single_normal_component(&name, "Invalid worktree name")?;
     // 串行化同一 workspace 的生命周期操作，防止 delete vs restore TOCTOU、double-delete 竞态。
     let lifecycle_lock = crate::state::workspace_lifecycle_lock(workspace_path);
     let _lifecycle_guard = crate::state::lock_lifecycle_with_timeout(
@@ -2231,6 +2450,7 @@ pub fn delete_archived_worktree_in_workspace(
     )?;
     // 锁内读取最新配置，防止并发丢更新。
     let config = crate::config::load_workspace_config(workspace_path);
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let root = PathBuf::from(workspace_path);
     let worktree_path = root.join(&config.worktrees_dir).join(&name);
@@ -2293,6 +2513,7 @@ pub fn delete_archived_worktree_in_workspace(
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
+            validate_single_normal_component(&proj_name, "Invalid project name")?;
             let main_proj_path = main_projects.join(&proj_name);
             if !main_proj_path.exists() {
                 log::info!(
@@ -2304,7 +2525,7 @@ pub fn delete_archived_worktree_in_workspace(
             affected_main_projects.push(main_proj_path.clone());
             let wt_dir = proj_path.to_string_lossy().to_string();
             match run_git_command_with_timeout_secs(
-                &["worktree", "remove", "--force", &wt_dir],
+                &["worktree", "remove", "--force", "--", &wt_dir],
                 &main_proj_path.to_string_lossy(),
                 DELETE_GIT_TIMEOUT_SECS,
             ) {
@@ -2404,7 +2625,7 @@ pub fn delete_archived_worktree_in_workspace(
 
         let proj_name = proj_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         match run_git_command_with_timeout_secs(
-            &["branch", "-D", &branch_name_owned],
+            &["branch", "-D", "--", &branch_name_owned],
             &proj_path.to_string_lossy(),
             DELETE_GIT_TIMEOUT_SECS,
         ) {
@@ -2490,6 +2711,8 @@ pub fn add_project_to_worktree_in_workspace(
     request: AddProjectToWorktreeRequest,
 ) -> Result<(), String> {
     validate_git_ref_name(&request.base_branch)?;
+    validate_single_normal_component(&request.worktree_name, "Invalid worktree name")?;
+    validate_single_normal_component(&request.project_name, "Invalid project name")?;
 
     // 串行化同一 workspace 的生命周期操作，避免与 archive/delete 同一 worktree 交叉竞态。
     let lifecycle_lock = crate::state::workspace_lifecycle_lock(workspace_path);
@@ -2499,6 +2722,7 @@ pub fn add_project_to_worktree_in_workspace(
     )?;
     // 锁内读取最新配置，防止并发丢更新。
     let config = crate::config::load_workspace_config(workspace_path);
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     let root = PathBuf::from(workspace_path);
     let worktree_path = root
@@ -2551,6 +2775,9 @@ pub fn add_project_to_worktree_in_workspace(
             git_user_email: None,
             tags: vec![],
         });
+    for folder in &proj_config.linked_folders {
+        validate_relative_normal_path(folder, "Invalid linked folder path")?;
+    }
 
     // Resolve display name from mapping (used as branch name)
     let mapping_path = root.join(&config.worktrees_dir).join("mapping.json");
@@ -2588,6 +2815,7 @@ pub fn add_project_to_worktree_in_workspace(
                 main_proj_path.to_string_lossy().as_ref(),
                 "branch",
                 "--list",
+                "--",
                 &branch_name,
             ])
             .output()
@@ -2632,6 +2860,7 @@ pub fn add_project_to_worktree_in_workspace(
                 main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
+                "--",
                 wt_proj_path.to_string_lossy().as_ref(),
                 &branch_name,
             ])
@@ -2652,6 +2881,7 @@ pub fn add_project_to_worktree_in_workspace(
                 "--track",
                 "-b",
                 &branch_name,
+                "--",
                 wt_proj_path.to_string_lossy().as_ref(),
                 &format!("origin/{}", branch_name),
             ])
@@ -2670,9 +2900,10 @@ pub fn add_project_to_worktree_in_workspace(
                 main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
-                wt_proj_path.to_string_lossy().as_ref(),
                 "-b",
                 &branch_name,
+                "--",
+                wt_proj_path.to_string_lossy().as_ref(),
                 &format!("origin/{}", request.base_branch),
             ])
             .output()
@@ -2704,7 +2935,7 @@ pub fn add_project_to_worktree_in_workspace(
         // Even though there are no user commits yet, this is necessary to prevent
         // IDEs from defaulting to push to the base branch (uat/main).
         let push_output = run_git_command_with_timeout(
-            &["push", "-u", "origin", &branch_name, "--no-verify"],
+            &["push", "-u", "origin", "--no-verify", "--", &branch_name],
             wt_proj_path.to_string_lossy().as_ref(),
         );
         match push_output {
@@ -2763,6 +2994,7 @@ pub fn add_project_to_worktree_in_workspace(
                         "rm",
                         "--cached",
                         "-r",
+                        "--",
                         folder_name,
                     ])
                     .output()
@@ -2846,6 +3078,7 @@ pub fn deploy_to_main_impl(
     window_label: &str,
     worktree_name: String,
 ) -> Result<DeployToMainResult, String> {
+    validate_single_normal_component(&worktree_name, "Invalid worktree name")?;
     let workspace_path =
         crate::config::get_window_workspace_path(window_label).ok_or("No workspace selected")?;
 
@@ -2857,6 +3090,7 @@ pub fn deploy_to_main_impl(
     )?;
     // 锁内读取最新配置，防止并发丢更新。
     let config = crate::config::load_workspace_config(&workspace_path);
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
 
     // Check not already occupied
     if let Some(existing) = load_occupation_state(&workspace_path) {
@@ -2891,8 +3125,13 @@ pub fn deploy_to_main_impl(
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
+            validate_single_normal_component(&proj_name, "Invalid project name")?;
+            if let Some(proj_cfg) = config.projects.iter().find(|p| p.name == proj_name) {
+                validate_git_ref_name(&proj_cfg.base_branch)?;
+            }
 
             let (current_branch, _) = crate::git_ops::get_branch_and_dirty_count(&proj_path);
+            validate_git_ref_name(&current_branch)?;
             wt_branches.insert(proj_name, current_branch);
         }
     }
@@ -2913,6 +3152,7 @@ pub fn deploy_to_main_impl(
 
         let (current_branch, uncommitted_count) =
             crate::git_ops::get_branch_and_dirty_count(&main_proj_path);
+        validate_git_ref_name(&current_branch)?;
         if uncommitted_count > 0 {
             return Err(format!(
                 "Project '{}' in main workspace has {} uncommitted changes. Please commit or stash them first.",
@@ -2999,6 +3239,7 @@ pub fn deploy_to_main_impl(
                 main_proj_path.to_string_lossy().as_ref(),
                 "checkout",
                 wt_branch,
+                "--",
             ])
             .output();
 
@@ -3103,6 +3344,8 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
 
     let occupation =
         load_occupation_state(&workspace_path).ok_or("Main workspace is not currently occupied")?;
+    validate_relative_normal_path(&config.worktrees_dir, "Invalid worktrees_dir")?;
+    validate_single_normal_component(&occupation.worktree_name, "Invalid worktree name")?;
 
     let root = PathBuf::from(&workspace_path);
     let main_projects_path = root.join("projects");
@@ -3132,6 +3375,8 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
 
     // Switch main workspace projects back to original branches
     for (proj_name, original_branch) in &occupation.original_branches {
+        validate_single_normal_component(proj_name, "Invalid project name")?;
+        validate_git_ref_name(original_branch)?;
         let main_proj_path = main_projects_path.join(proj_name);
         if !main_proj_path.exists() {
             continue;
@@ -3181,6 +3426,7 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
                 main_proj_path.to_string_lossy().as_ref(),
                 "checkout",
                 original_branch,
+                "--",
             ])
             .output()
             .map_err(|e| format!("Failed to switch project '{}': {}", proj_name, e))?;
@@ -3206,6 +3452,7 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
             .worktree_branches
             .get(proj_name)
             .unwrap_or(&occupation.worktree_name);
+        validate_git_ref_name(branch)?;
         log::info!(
             "[deploy] Re-attaching worktree project '{}' to branch '{}'",
             proj_name,
@@ -3218,6 +3465,7 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
                 wt_proj_path.to_string_lossy().as_ref(),
                 "checkout",
                 branch,
+                "--",
             ])
             .output();
 
@@ -5337,5 +5585,229 @@ mod tests {
             git_output(&wt_project, &["branch", "--show-current"]),
             "skip-fetch-feature"
         );
+    }
+
+    #[test]
+    fn junction_reparse_buffer_strips_verbatim_prefix_and_encodes_utf16_layout() {
+        let (subst, print) = format_junction_targets(Path::new(r"\\?\C:\workspace\node_modules\"))
+            .expect("format standard verbatim path");
+        assert_eq!(print, r"C:\workspace\node_modules");
+        assert_eq!(subst, r"\??\C:\workspace\node_modules");
+
+        let (unc_subst, unc_print) =
+            format_junction_targets(Path::new(r"\\?\UNC\fileserver\share\dir\"))
+                .expect("format UNC verbatim path");
+        assert_eq!(unc_print, r"\\fileserver\share\dir");
+        assert_eq!(unc_subst, r"\??\UNC\fileserver\share\dir");
+
+        let (root_subst, root_print) =
+            format_junction_targets(Path::new(r"\\?\C:\")).expect("format drive root");
+        assert_eq!(root_print, r"C:\");
+        assert_eq!(root_subst, r"\??\C:\");
+
+        let (buf, total_bytes) =
+            build_junction_reparse_buffer(&subst, &print).expect("build reparse buffer");
+        assert_eq!(buf.reparse_tag, IO_REPARSE_TAG_MOUNT_POINT);
+        assert_eq!(buf.reserved, 0);
+        assert_eq!(buf.substitute_name_offset, 0);
+        let expected_subst_len = subst.encode_utf16().count() * 2;
+        let expected_print_len = print.encode_utf16().count() * 2;
+        assert_eq!(buf.substitute_name_length as usize, expected_subst_len);
+        assert_eq!(buf.print_name_offset as usize, expected_subst_len + 2);
+        assert_eq!(buf.print_name_length as usize, expected_print_len);
+        assert_eq!(
+            buf.reparse_data_length as usize,
+            8 + expected_subst_len + 2 + expected_print_len + 2
+        );
+        assert_eq!(total_bytes as usize, 8 + buf.reparse_data_length as usize);
+
+        let subst_end = subst.encode_utf16().count();
+        assert_eq!(
+            String::from_utf16(&buf.path_buffer[..subst_end]).unwrap(),
+            subst
+        );
+        assert_eq!(buf.path_buffer[subst_end], 0);
+        let print_start = subst_end + 1;
+        let print_end = print_start + print.encode_utf16().count();
+        assert_eq!(
+            String::from_utf16(&buf.path_buffer[print_start..print_end]).unwrap(),
+            print
+        );
+        assert_eq!(buf.path_buffer[print_end], 0);
+    }
+
+    #[serial]
+    #[tokio::test]
+    async fn worktree_commands_reject_path_traversal_and_invalid_config_paths() {
+        let workspace = tempfile::tempdir().expect("create workspace");
+        make_origin_backed_project(workspace.path(), "demo");
+        let label = bind_workspace(
+            workspace.path(),
+            &workspace_config(vec![project_config("demo")]),
+        );
+
+        // folder_name / name traversal in create_worktree
+        for bad in ["../escape", r"..\escape", "sub/dir", "C:foo", "."] {
+            let err = create_worktree_impl(
+                &label,
+                CreateWorktreeRequest {
+                    name: "valid-branch".to_string(),
+                    folder_name: Some(bad.to_string()),
+                    projects: vec![],
+                },
+            )
+            .unwrap_err();
+            assert!(!err.is_empty(), "expected error for folder_name={bad:?}");
+
+            assert!(archive_worktree_impl(&label, bad.to_string()).is_err());
+            assert!(restore_worktree_impl(&label, bad.to_string()).is_err());
+            assert!(delete_archived_worktree_in_workspace(
+                &workspace.path().to_string_lossy(),
+                bad.to_string()
+            )
+            .is_err());
+            assert!(check_worktree_status_impl(&label, bad.to_string()).is_err());
+            assert!(deploy_to_main_impl(&label, bad.to_string()).is_err());
+            assert!(update_worktree_color_impl(&label, bad.to_string(), None).is_err());
+            assert!(update_worktree_color(
+                label.clone(),
+                bad.to_string(),
+                None,
+                Some(workspace.path().to_string_lossy().to_string()),
+            )
+            .await
+            .is_err());
+            assert!(add_project_to_worktree_impl(
+                &label,
+                AddProjectToWorktreeRequest {
+                    worktree_name: bad.to_string(),
+                    project_name: "demo".to_string(),
+                    base_branch: "main".to_string(),
+                },
+            )
+            .is_err());
+            assert!(add_project_to_worktree_impl(
+                &label,
+                AddProjectToWorktreeRequest {
+                    worktree_name: "valid".to_string(),
+                    project_name: bad.to_string(),
+                    base_branch: "main".to_string(),
+                },
+            )
+            .is_err());
+        }
+
+        // Branch with `/` without folder_name must be rejected so folder stays single-component.
+        let slash_err = create_worktree_impl(
+            &label,
+            CreateWorktreeRequest {
+                name: "feature/nested".to_string(),
+                folder_name: None,
+                projects: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(slash_err.contains("Invalid worktree name"), "{slash_err}");
+
+        // Invalid project.name in create_worktree
+        let proj_err = create_worktree_impl(
+            &label,
+            CreateWorktreeRequest {
+                name: "valid-wt".to_string(),
+                folder_name: None,
+                projects: vec![CreateProjectRequest {
+                    name: "../escape".to_string(),
+                    base_branch: "main".to_string(),
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(proj_err.contains("Invalid project name"), "{proj_err}");
+
+        // Invalid config.worktrees_dir, linked_workspace_items, vault_linked_workspace_items, linked_folders
+        let mut bad_wt_dir = workspace_config(vec![project_config("demo")]);
+        bad_wt_dir.worktrees_dir = "../outside".to_string();
+        let bad_wt_label = bind_workspace(workspace.path(), &bad_wt_dir);
+        assert!(create_worktree_impl(
+            &bad_wt_label,
+            CreateWorktreeRequest {
+                name: "wt1".to_string(),
+                folder_name: None,
+                projects: vec![],
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid worktrees_dir"));
+
+        let mut bad_linked_ws = workspace_config(vec![project_config("demo")]);
+        bad_linked_ws.linked_workspace_items = vec!["../secret".to_string()];
+        let bad_linked_label = bind_workspace(workspace.path(), &bad_linked_ws);
+        assert!(create_worktree_impl(
+            &bad_linked_label,
+            CreateWorktreeRequest {
+                name: "wt2".to_string(),
+                folder_name: None,
+                projects: vec![],
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid linked workspace item"));
+
+        let mut bad_vault_ws = workspace_config(vec![project_config("demo")]);
+        bad_vault_ws.vault_linked_workspace_items = vec!["/etc/passwd".to_string()];
+        let bad_vault_label = bind_workspace(workspace.path(), &bad_vault_ws);
+        assert!(create_worktree_impl(
+            &bad_vault_label,
+            CreateWorktreeRequest {
+                name: "wt3".to_string(),
+                folder_name: None,
+                projects: vec![],
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid vault linked workspace item"));
+
+        let mut bad_proj_linked = workspace_config(vec![project_config("demo")]);
+        bad_proj_linked.projects[0].linked_folders = vec![r"..\evil".to_string()];
+        let bad_proj_label = bind_workspace(workspace.path(), &bad_proj_linked);
+        assert!(create_worktree_impl(
+            &bad_proj_label,
+            CreateWorktreeRequest {
+                name: "wt4".to_string(),
+                folder_name: None,
+                projects: vec![CreateProjectRequest {
+                    name: "demo".to_string(),
+                    base_branch: "main".to_string(),
+                }],
+            },
+        )
+        .unwrap_err()
+        .contains("Invalid linked folder path"));
+    }
+
+    #[serial]
+    #[test]
+    fn deploy_to_main_validates_git_ref_names() {
+        let workspace = tempfile::tempdir().expect("create workspace");
+        make_origin_backed_project(workspace.path(), "demo");
+        let mut cfg = workspace_config(vec![project_config("demo")]);
+        let label = bind_workspace(workspace.path(), &cfg);
+        create_worktree_impl(
+            &label,
+            CreateWorktreeRequest {
+                name: "deploy-ref-check".to_string(),
+                folder_name: None,
+                projects: vec![CreateProjectRequest {
+                    name: "demo".to_string(),
+                    base_branch: "main".to_string(),
+                }],
+            },
+        )
+        .expect("create worktree");
+
+        cfg.projects[0].base_branch = "-bad-base".to_string();
+        let bad_label = bind_workspace(workspace.path(), &cfg);
+        let err = deploy_to_main_impl(&bad_label, "deploy-ref-check".to_string()).unwrap_err();
+        assert_eq!(err, "无效的分支名");
     }
 }
