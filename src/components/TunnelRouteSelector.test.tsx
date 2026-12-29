@@ -1,4 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import i18next from 'i18next';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const routeMocks = vi.hoisted(() => ({
@@ -18,6 +20,8 @@ vi.mock('../lib/tunnelRoute', () => routeMocks);
 
 import { TunnelRouteSelector } from './TunnelRouteSelector';
 import type { TunnelRouteDiscovery } from '../lib/tunnelRoute';
+import enUS from '../locales/en-US.json';
+import zhCN from '../locales/zh-CN.json';
 
 const discovery: TunnelRouteDiscovery = {
   route_session_id: 'rts_1',
@@ -106,5 +110,80 @@ describe('TunnelRouteSelector', () => {
       expect(routeMocks.discoverTunnelRoutes).toHaveBeenCalledWith(5);
     });
     expect(screen.queryByLabelText('路由节点')).not.toBeInTheDocument();
+  });
+
+  it('allows switching route peers in compact variant', async () => {
+    const onSelected = vi.fn();
+
+    render(<TunnelRouteSelector variant="compact" onSelected={onSelected} />);
+
+    const select = await screen.findByLabelText('路由节点');
+    await waitFor(() => expect(select).not.toBeDisabled());
+    fireEvent.change(select, { target: { value: 'aliyun-cn-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '切换' }));
+
+    await waitFor(() => {
+      expect(routeMocks.selectTunnelRoute).toHaveBeenCalledWith(discovery, 'aliyun-cn-1');
+    });
+    expect(onSelected).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles unreachable nodes, switch errors, probe errors, and cancel action', async () => {
+    const onCancel = vi.fn();
+    const withUnreachable: TunnelRouteDiscovery = {
+      ...discovery,
+      options: [
+        discovery.options[0],
+        {
+          ...discovery.options[1],
+          median_browser_rtt_ms: null,
+          reachable: false,
+        },
+      ],
+    };
+    routeMocks.discoverTunnelRoutes.mockResolvedValueOnce(withUnreachable);
+    routeMocks.selectTunnelRoute.mockResolvedValueOnce(null);
+
+    const { rerender } = render(
+      <TunnelRouteSelector variant="gate" onSelected={vi.fn()} onCancel={onCancel} />,
+    );
+
+    expect(await screen.findByText('不可达')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /center/ })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '返回' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '进入分享页面' }));
+    expect(await screen.findByText('路由切换失败，请重新测试或选择其他节点')).toBeInTheDocument();
+
+    routeMocks.discoverTunnelRoutes.mockRejectedValueOnce(new Error('probe err'));
+    rerender(<TunnelRouteSelector key="retry" variant="gate" onSelected={vi.fn()} />);
+    expect(await screen.findByText('路由节点测试失败')).toBeInTheDocument();
+  });
+
+  it('renders localized English copy when i18n is configured to en-US', async () => {
+    const i18n = i18next.createInstance();
+    await i18n.use(initReactI18next).init({
+      lng: 'en-US',
+      resources: {
+        'en-US': { translation: enUS },
+        'zh-CN': { translation: zhCN },
+      },
+      interpolation: { escapeValue: false },
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <TunnelRouteSelector variant="gate" onSelected={vi.fn()} onCancel={vi.fn()} />
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText('Select route node')).toBeInTheDocument();
+    expect(screen.getByText('Tested 5 times per node, showing median latency')).toBeInTheDocument();
+    expect(screen.getByText('Current domain')).toBeInTheDocument();
+    expect(screen.getByText('Recommended aliyun-cn-1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Back' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enter shared workspace' })).toBeInTheDocument();
   });
 });

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   WelcomeView,
@@ -61,6 +62,10 @@ function MemoryWatch() {
 function App() {
   const { t } = useTranslation();
   const [crashReport, setCrashReport] = useState<CrashReport | null>(null);
+  const [mobileViewportHeight, setMobileViewportHeight] = useState<number | null>(null);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [mobileDetailTab, setMobileDetailTab] = useState<'projects' | 'changes' | 'terminals'>('projects');
+  const [pendingQuickTerminalPath, setPendingQuickTerminalPath] = useState<string | null>(null);
   // In Tauri desktop or web non-mobile, cells handle their own state.
   // App shell only needs workspace list for routing. Mobile needs full state.
   const shellMode = isTauri() || !window.matchMedia("(max-width: 639px)").matches;
@@ -126,18 +131,63 @@ function App() {
     void syncIpcTimeoutFromBackend().catch(() => {});
   }, [browserAuth.browserAuthenticated]);
 
+  useEffect(() => {
+    if (!isMobileWeb) {
+      setMobileViewportHeight(null);
+      setKeyboardOpen(false);
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) return;
+
+    const update = () => {
+      setMobileViewportHeight(vv.height);
+      setKeyboardOpen(window.innerHeight - vv.height > 120);
+      window.dispatchEvent(new Event('resize'));
+    };
+
+    update();
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      vv.removeEventListener('scroll', update);
+    };
+  }, [isMobileWeb]);
+
+  useEffect(() => {
+    if (!isMobileWeb || mobileViewportHeight == null) return;
+    const rafId = requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isMobileWeb, mobileViewportHeight, keyboardOpen]);
+
+  const { handleTerminalTabClick } = terminalHook;
+  const selectedWorktree = actions.selectedWorktree;
+  useEffect(() => {
+    if (!pendingQuickTerminalPath || !selectedWorktree) return;
+    const matchesSelected = pendingQuickTerminalPath === selectedWorktree.path
+      || pendingQuickTerminalPath.startsWith(`${selectedWorktree.path}/`)
+      || pendingQuickTerminalPath.startsWith(`${selectedWorktree.path}\\`)
+      || selectedWorktree.projects.some((p) => p.path === pendingQuickTerminalPath);
+    if (!matchesSelected) return;
+    handleTerminalTabClick(pendingQuickTerminalPath);
+    setPendingQuickTerminalPath(null);
+  }, [pendingQuickTerminalPath, selectedWorktree, handleTerminalTabClick]);
+
   // Browser mode: kicked screen
   if (!isTauri() && wasKicked) {
     return (
-      <div className="min-h-screen bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex items-center justify-center">
-        <div className="w-80 space-y-4 text-center">
+      <div className="min-h-dvh bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex items-center justify-center px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+        <div className="w-full max-w-[400px] bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg p-6 shadow-[0_8px_32px_rgba(0,0,0,0.5)] space-y-4 text-center">
           <div className="w-12 h-12 mx-auto bg-[var(--color-error)]/10 rounded-full flex items-center justify-center">
-            <span className="text-[var(--color-error)] text-xl">!</span>
+            <AlertTriangle className="w-6 h-6 text-[var(--color-error)]" />
           </div>
           <h1 className="text-xl font-semibold">{t('app.kickedTitle')}</h1>
           <p className="text-sm text-[var(--color-text-secondary)]">{t('app.kickedDesc')}</p>
           <Button
-            className="w-full"
+            className="w-full h-11 sm:h-9"
             onClick={() => { setWasKicked(false); window.location.reload(); }}
           >
             {t('app.kickedReconnect')}
@@ -150,8 +200,8 @@ function App() {
   // Browser mode: login screen
   if (!isTauri() && !browserAuth.browserAuthenticated) {
     return (
-      <div className="min-h-screen bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex items-center justify-center">
-        <div className="w-96 max-w-[calc(100vw-2rem)] space-y-4">
+      <div className="min-h-dvh bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex items-center justify-center px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+        <div className="w-full max-w-[400px] bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg p-6 shadow-[0_8px_32px_rgba(0,0,0,0.5)] space-y-4">
           {browserAuth.browserRouteSelectionPending ? (
             <TunnelRouteSelector
               variant="gate"
@@ -161,9 +211,7 @@ function App() {
           ) : (
             <>
               <div className="text-center space-y-2">
-                <div className="w-10 h-10 mx-auto bg-[var(--color-accent)]/20 rounded-lg flex items-center justify-center mb-3">
-                  <RefreshIcon className="w-5 h-5 text-[var(--color-accent)]" />
-                </div>
+                <img src="/app-icon.svg" alt="" className="w-10 h-10 mx-auto mb-3 rounded-lg" />
                 <h1 className="text-xl font-semibold">Worktree Manager</h1>
                 {shareWorkspaceName && (
                   <p className="text-sm text-[var(--color-accent)]">{t('app.loginWorkspaceName', { name: shareWorkspaceName })}</p>
@@ -177,14 +225,14 @@ function App() {
                   value={browserAuth.browserLoginPassword}
                   onChange={(e) => browserAuth.setBrowserLoginPassword(e.target.value)}
                   autoFocus
-                  className="bg-[var(--color-bg-surface)] border-[var(--color-border)]"
+                  className="bg-[var(--color-bg-base)] border-[var(--color-border)]"
                 />
                 {browserAuth.browserLoginError && (
                   <p className="text-sm text-[var(--color-error)]">{browserAuth.browserLoginError}</p>
                 )}
                 <Button
                   type="submit"
-                  className="w-full"
+                  className="w-full h-11 sm:h-9"
                   disabled={browserAuth.browserLoggingIn || !browserAuth.browserLoginPassword.trim()}
                 >
                   {browserAuth.browserLoggingIn ? t('app.loginVerifying') : t('app.loginEnter')}
@@ -247,15 +295,15 @@ function App() {
           </div>
         )}
 
-        {/* Browser mode: WebSocket disconnected overlay */}
-        {!isTauri() && browserAuth.browserAuthenticated && !wsConnected && (
+        {/* Browser mode: WebSocket disconnected overlay (desktop/tablet web) */}
+        {!isMobileWeb && !isTauri() && browserAuth.browserAuthenticated && !wsConnected && (
           <div className="fixed top-0 left-0 right-0 z-40 bg-[var(--color-warning)]/10 text-[var(--color-warning)] text-xs py-1.5 px-4 text-center flex items-center justify-center gap-2">
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--color-warning)] animate-pulse" />
             {t('app.wsDisconnected')}
           </div>
         )}
 
-        {!isTauri() && browserAuth.browserAuthenticated && shouldUseTunnelRouteSelection() && (
+        {!isMobileWeb && !isTauri() && browserAuth.browserAuthenticated && shouldUseTunnelRouteSelection() && (
           <div className="fixed top-3 right-3 z-50">
             <TunnelRouteSelector
               variant="compact"
@@ -281,7 +329,30 @@ function App() {
 
         {/* ==================== Mobile Layout ==================== */}
         {isMobileWeb && (
-          <div className="bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex flex-col overflow-hidden" style={{ height: '100dvh' }}>
+          <div
+            className="bg-[var(--color-bg-base)] text-[var(--color-text-primary)] flex flex-col overflow-hidden pt-[env(safe-area-inset-top,0px)]"
+            style={{ height: mobileViewportHeight != null ? `${mobileViewportHeight}px` : '100dvh' }}
+          >
+            {/* Stacked mobile status / route bar */}
+            {!isTauri() && browserAuth.browserAuthenticated && (!wsConnected || shouldUseTunnelRouteSelection()) && (
+              <div className="shrink-0 flex flex-col empty:hidden">
+                {!wsConnected && (
+                  <div className="bg-[var(--color-warning)]/10 border-b border-[var(--color-warning)]/20 text-[var(--color-warning)] text-xs py-1.5 px-4 text-center flex items-center justify-center gap-2">
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--color-warning)] animate-pulse" />
+                    {t('app.wsDisconnected')}
+                  </div>
+                )}
+                {shouldUseTunnelRouteSelection() && (
+                  <div className="px-3 pt-2 pb-1 empty:hidden">
+                    <TunnelRouteSelector
+                      variant="compact"
+                      onSelected={() => window.location.reload()}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Mobile content area */}
             <div className="flex-1 min-h-0 overflow-hidden">
               {/* List view */}
@@ -293,22 +364,42 @@ function App() {
                   mainWorkspace={workspace.mainWorkspace}
                   selectedWorktree={actions.selectedWorktree}
                   onSelectWorktree={(wt) => {
+                    setMobileDetailTab('projects');
+                    setPendingQuickTerminalPath(null);
                     actions.handleSelectWorktree(wt);
                     setMobileView('detail');
                   }}
+                  onSwitchWorkspace={workspace.switchWorkspace}
                   onRefresh={workspace.loadData}
                   lockedWorktrees={locks.lockedWorktrees}
                   shareActive={share.shareActive}
                   onOpenCreateModal={actions.openCreateModal}
+                  activatedTerminals={terminalHook.activatedTerminals}
+                  onQuickOpenTerminal={(wt, projectPath) => {
+                    const targetPath = projectPath || wt.projects[0]?.path || wt.path;
+                    setMobileDetailTab('terminals');
+                    if (actions.selectedWorktree?.path === wt.path) {
+                      terminalHook.handleTerminalTabClick(targetPath);
+                    } else {
+                      actions.handleSelectWorktree(wt);
+                      setPendingQuickTerminalPath(targetPath);
+                    }
+                    setMobileView('detail');
+                  }}
                 />
               )}
 
-              {/* Detail view (with embedded Projects/Terminals tabs) */}
+              {/* Detail view (with embedded Projects/Changes/Terminals tabs) */}
               {mobileView === 'detail' && (
                 <MobileWorktreeDetail
                   selectedWorktree={actions.selectedWorktree}
                   mainWorkspace={workspace.mainWorkspace}
-                  onBack={() => setMobileView('list')}
+                  onBack={() => {
+                    setMobileView('list');
+                    setMobileDetailTab('projects');
+                    setPendingQuickTerminalPath(null);
+                  }}
+                  defaultTab={mobileDetailTab}
                   onSwitchBranch={workspace.switchBranch}
                   onArchive={() => actions.selectedWorktree && actions.openArchiveModal(actions.selectedWorktree)}
                   onRestore={actions.handleRestoreWorktree}
@@ -348,6 +439,7 @@ function App() {
                   onStartRecording={voice.startRecording}
                   onStopRecording={voice.stopRecording}
                   staging={voice.staging}
+                  keyboardOpen={keyboardOpen}
                 />
               )}
 

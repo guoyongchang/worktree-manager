@@ -1,17 +1,35 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MobileWorktreeDetail } from './MobileWorktreeDetail';
 import { isProjectGitBusy, resetGitActionQueuesForTest } from '@/lib/gitActionQueue';
 
+const gitOpsPropsSpy = vi.hoisted(() => vi.fn());
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: (key: string, opts?: string | { count?: number; defaultValue?: string }) => {
+      if (typeof opts === 'object' && opts !== null && typeof opts.count === 'number') {
+        return `${key}(${opts.count})`;
+      }
+      return key;
+    },
   }),
 }));
 
 vi.mock('./GitOperations', () => ({
-  GitOperations: () => <div data-testid="git-operations" />,
+  GitOperations: (props: { projectPath: string; onOpenTerminal?: (path: string) => void }) => {
+    gitOpsPropsSpy(props);
+    return (
+      <div data-testid="git-operations">
+        {props.onOpenTerminal && (
+          <button type="button" onClick={() => props.onOpenTerminal?.(props.projectPath)}>
+            git-open-terminal
+          </button>
+        )}
+      </div>
+    );
+  },
 }));
 
 vi.mock('./TerminalPanel', () => ({
@@ -22,8 +40,34 @@ vi.mock('../lib/clipboard', () => ({
   copyText: vi.fn().mockResolvedValue(undefined),
 }));
 
+const sampleWorktree = {
+  name: 'feat/mobile',
+  path: '/ws/worktrees/feat-mobile',
+  is_archived: false,
+  projects: [
+    {
+      name: 'api',
+      path: '/ws/worktrees/feat-mobile/projects/api',
+      current_branch: 'feat/mobile',
+      base_branch: 'main',
+      test_branch: 'test',
+      has_uncommitted: false,
+      uncommitted_count: 0,
+      is_merged_to_test: false,
+      is_merged_to_base: false,
+      ahead_of_base: 0,
+      behind_base: 0,
+      ahead_of_test: 0,
+      unpushed_commits: 0,
+      remote_url: '',
+    },
+  ],
+};
+
 describe('MobileWorktreeDetail', () => {
   afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
     resetGitActionQueuesForTest();
     vi.clearAllMocks();
   });
@@ -38,29 +82,7 @@ describe('MobileWorktreeDetail', () => {
 
     render(
       <MobileWorktreeDetail
-        selectedWorktree={{
-          name: 'feat/mobile',
-          path: '/ws/worktrees/feat-mobile',
-          is_archived: false,
-          projects: [
-            {
-              name: 'api',
-              path: '/ws/worktrees/feat-mobile/projects/api',
-              current_branch: 'feat/mobile',
-              base_branch: 'main',
-              test_branch: 'test',
-              has_uncommitted: false,
-              uncommitted_count: 0,
-              is_merged_to_test: false,
-              is_merged_to_base: false,
-              ahead_of_base: 0,
-              behind_base: 0,
-              ahead_of_test: 0,
-              unpushed_commits: 0,
-              remote_url: '',
-            },
-          ],
-        }}
+        selectedWorktree={sampleWorktree}
         mainWorkspace={null}
         onBack={vi.fn()}
         onSwitchBranch={onSwitchBranch}
@@ -101,5 +123,209 @@ describe('MobileWorktreeDetail', () => {
       await Promise.resolve();
     });
     expect(onSwitchBranch).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api', 'test');
+  });
+
+  it('shows copy-path feedback for 1.5s and applies 3px warning left border for uncommitted projects', async () => {
+    vi.useFakeTimers();
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...sampleWorktree,
+          projects: [
+            {
+              ...sampleWorktree.projects[0],
+              uncommitted_count: 2,
+              has_uncommitted: true,
+            },
+          ],
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+      />,
+    );
+
+    const projectCard = screen.getByText('api').closest('.bg-\\[var\\(--color-bg-surface\\)\\]')!;
+    expect(projectCard.className).toContain('border-l-[3px]');
+    expect(projectCard.className).toContain('border-l-[var(--color-warning)]');
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('/ws/worktrees/feat-mobile'));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('common.copied')).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(screen.queryByText('common.copied')).not.toBeInTheDocument();
+  });
+
+  it('supports 3-tab switching (Projects | Changes | Terminals), project M chip filter, quick terminal, and keyboardOpen hiding', () => {
+    const onOpenTerminalPanel = vi.fn();
+    const renderChangesView = vi.fn((ctx) => (
+      <div data-testid="changes-view" data-selected-project={ctx.selectedProjectPath ?? 'all'}>
+        <button type="button" onClick={() => ctx.onOpenTerminal('/ws/worktrees/feat-mobile/projects/api')}>
+          changes-open-terminal
+        </button>
+      </div>
+    ));
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...sampleWorktree,
+          projects: [
+            {
+              ...sampleWorktree.projects[0],
+              uncommitted_count: 4,
+              has_uncommitted: true,
+            },
+          ],
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onOpenTerminalPanel={onOpenTerminalPanel}
+        keyboardOpen={true}
+        renderChangesView={renderChangesView}
+      />,
+    );
+
+    expect(screen.getByText('mobile.tabProjects')).toBeInTheDocument();
+    expect(screen.getByText('mobile.tabChanges')).toBeInTheDocument();
+    expect(screen.getByText('mobile.tabTerminals')).toBeInTheDocument();
+    expect(screen.getByText('4')).toBeInTheDocument();
+
+    // Tapping M 4 chip jumps to Changes tab pre-filtered to project path without expanding project card
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.viewChanges(4)' }));
+    expect(screen.getByTestId('changes-view')).toHaveAttribute(
+      'data-selected-project',
+      '/ws/worktrees/feat-mobile/projects/api',
+    );
+    expect(screen.queryByTestId('git-operations')).not.toBeInTheDocument();
+
+    // Tapping open terminal inside Changes view jumps to Terminals tab and hides bottom bar when keyboardOpen
+    fireEvent.click(screen.getByRole('button', { name: 'changes-open-terminal' }));
+    expect(onOpenTerminalPanel).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api');
+    expect(screen.getByText('mobile.openTerminalFor')).toBeInTheDocument();
+    expect(screen.getByText('mobile.noTerminalsOpen')).toBeInTheDocument();
+    expect(screen.getByText('mobile.tapProjectToStart')).toBeInTheDocument();
+    expect(screen.queryByText('mobile.tabProjects')).not.toBeInTheDocument();
+    expect(screen.queryByText('mobile.tabChanges')).not.toBeInTheDocument();
+    expect(screen.queryByText('mobile.tabTerminals')).not.toBeInTheDocument();
+  });
+
+  it('wires 1-tap quick terminal button on project card header and GitOperations onOpenTerminal', () => {
+    const onOpenTerminalPanel = vi.fn();
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={sampleWorktree}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onOpenTerminalPanel={onOpenTerminalPanel}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.openTerminal api' }));
+    expect(onOpenTerminalPanel).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api');
+    expect(screen.getByText('mobile.openTerminalFor')).toBeInTheDocument();
+
+    // Return to Projects tab and test GitOperations onOpenTerminal
+    fireEvent.click(screen.getByText('mobile.tabProjects'));
+    fireEvent.click(screen.getByText('api'));
+    fireEvent.click(screen.getByRole('button', { name: 'git-open-terminal' }));
+    expect(onOpenTerminalPanel).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('mobile.openTerminalFor')).toBeInTheDocument();
+  });
+
+  it('opens More Actions bottom sheet and triggers deploy, exit occupation, add project, refresh, and archive', async () => {
+    const onDeployToMain = vi.fn().mockResolvedValue({ success: true });
+    const onExitOccupation = vi.fn().mockResolvedValue(undefined);
+    const onAddProjectToWorktree = vi.fn();
+    const onRefresh = vi.fn();
+    const onArchive = vi.fn();
+    const onRefreshAfterDeploy = vi.fn();
+
+    const { rerender } = render(
+      <MobileWorktreeDetail
+        selectedWorktree={sampleWorktree}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onDeployToMain={onDeployToMain}
+        onExitOccupation={onExitOccupation}
+        onAddProjectToWorktree={onAddProjectToWorktree}
+        onRefresh={onRefresh}
+        onArchive={onArchive}
+        onRefreshAfterDeploy={onRefreshAfterDeploy}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.moreActions' }));
+    const sheet = screen.getByRole('dialog', { name: 'mobile.moreActions' });
+    expect(sheet).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(within(sheet).getByRole('button', { name: 'mobile.deployToMain' }));
+      await Promise.resolve();
+    });
+    expect(onDeployToMain).toHaveBeenCalledWith('feat/mobile');
+    expect(onRefreshAfterDeploy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.moreActions' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'mobile.moreActions' })).getByRole('button', { name: 'sidebar.refresh' }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.moreActions' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'mobile.moreActions' })).getByRole('button', { name: 'detail.addProject' }));
+    expect(onAddProjectToWorktree).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.moreActions' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'mobile.moreActions' })).getByRole('button', { name: 'detail.archive' }));
+    expect(onArchive).toHaveBeenCalledTimes(1);
+
+    // When occupied by current worktree, action sheet shows exit occupation
+    rerender(
+      <MobileWorktreeDetail
+        selectedWorktree={sampleWorktree}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        occupation={{ worktree_name: 'feat/mobile', original_branches: {}, deployed_at: 'now' }}
+        onDeployToMain={onDeployToMain}
+        onExitOccupation={onExitOccupation}
+        onRefreshAfterDeploy={onRefreshAfterDeploy}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.moreActions' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog', { name: 'mobile.moreActions' })).getByRole('button', { name: 'deploy.exitOccupation' }));
+      await Promise.resolve();
+    });
+    expect(onExitOccupation).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows archived badge and restore/delete actions without bottom tab bar when archived', () => {
+    const onRestore = vi.fn();
+    const onDelete = vi.fn();
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={{ ...sampleWorktree, is_archived: true }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onRestore={onRestore}
+        onDelete={onDelete}
+      />,
+    );
+
+    expect(screen.getByText('sidebar.archived')).toBeInTheDocument();
+    expect(screen.queryByText('mobile.tabProjects')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'detail.restore' }));
+    expect(onRestore).toHaveBeenCalledWith('feat/mobile');
+
+    fireEvent.click(screen.getByRole('button', { name: 'detail.delete' }));
+    expect(onDelete).toHaveBeenCalledTimes(1);
   });
 });
