@@ -17,6 +17,7 @@ import {
     Rocket,
     LogOut,
     X,
+    CornerUpLeft,
 } from 'lucide-react';
 import { TerminalPanel } from './TerminalPanel';
 import { MobileChangedFilesView } from './MobileChangedFilesView';
@@ -496,6 +497,8 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                                     {(() => {
                                                         const isProjectSwitching = switchingProjects.includes(project.path);
                                                         const isProjectBusy = isProjectSwitching || busyGitKeys.has(normalizeGitProjectKey(project.path));
+                                                        const targetBranch = selectedWorktree.display_name || selectedWorktree.name;
+                                                        const showReturnToBranch = !isArchived && project.current_branch !== targetBranch;
                                                         return (
                                                             <>
                                                                 <div className="flex gap-1.5 flex-wrap">
@@ -531,6 +534,18 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                                                     >
                                                                         HEAD
                                                                     </button>
+                                                                    {showReturnToBranch && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleSwitchBranch(project.path, targetBranch)}
+                                                                            disabled={isProjectBusy}
+                                                                            title={t('detail.returnToBranch', { branch: targetBranch })}
+                                                                            className="min-h-9 px-3 rounded-md border border-[var(--color-accent)]/30 bg-[var(--color-accent)]/10 text-[var(--color-accent)] text-xs font-medium active:bg-[var(--color-accent)]/20 transition-colors disabled:opacity-50 inline-flex items-center gap-1.5"
+                                                                        >
+                                                                            <CornerUpLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                                                            {t('detail.returnToBranchShort')}
+                                                                        </button>
+                                                                    )}
                                                                 </div>
                                                                 {isProjectSwitching && (
                                                                     <span className="text-[10px] text-[var(--color-text-muted)] mt-1 block">{t('detail.switching')}</span>

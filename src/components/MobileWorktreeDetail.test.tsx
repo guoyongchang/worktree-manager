@@ -521,4 +521,125 @@ describe('MobileWorktreeDetail', () => {
     expect(onOpenTerminalPanel).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api');
     expect(screen.getByText('mobile.noTerminalsOpen')).toBeInTheDocument();
   });
+
+  it('renders return-to-feature-branch button when diverged from targetBranch, switches on click, and omits when matched or archived', async () => {
+    const chineseBranch = 'Web-13774PMS_平台品牌授权导出mq消息长度优化';
+    let resolveSwitch: () => void = () => {};
+    const onSwitchBranch = vi.fn(
+      () => new Promise<void>((resolve) => {
+        resolveSwitch = resolve;
+      }),
+    );
+
+    const aliasedWorktree = {
+      name: 'mango-erupt-bomb',
+      display_name: chineseBranch,
+      path: '/ws/worktrees/mango-erupt-bomb',
+      is_archived: false,
+      projects: [
+        {
+          ...sampleWorktree.projects[0],
+          name: 'pms-parent',
+          path: '/ws/worktrees/mango-erupt-bomb/projects/pms-parent',
+          current_branch: 'uat',
+          base_branch: 'uat',
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <MobileWorktreeDetail
+        selectedWorktree={aliasedWorktree}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onSwitchBranch={onSwitchBranch}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('pms-parent'));
+
+    const returnBtn = screen.getByRole('button', { name: 'detail.returnToBranchShort' });
+    expect(returnBtn).toBeInTheDocument();
+    expect(returnBtn).toHaveAttribute('title', 'detail.returnToBranch');
+
+    await act(async () => {
+      fireEvent.click(returnBtn);
+      await Promise.resolve();
+    });
+
+    expect(onSwitchBranch).toHaveBeenCalledWith(
+      '/ws/worktrees/mango-erupt-bomb/projects/pms-parent',
+      chineseBranch,
+    );
+    expect(returnBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveSwitch();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(returnBtn).not.toBeDisabled();
+
+    // Already on targetBranch -> button is omitted
+    rerender(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...aliasedWorktree,
+          projects: [
+            {
+              ...aliasedWorktree.projects[0],
+              current_branch: chineseBranch,
+            },
+          ],
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onSwitchBranch={onSwitchBranch}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'detail.returnToBranchShort' })).not.toBeInTheDocument();
+
+    // Archived worktree even when diverged -> button is omitted
+    rerender(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...aliasedWorktree,
+          is_archived: true,
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onSwitchBranch={onSwitchBranch}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'detail.returnToBranchShort' })).not.toBeInTheDocument();
+
+    // Falls back to selectedWorktree.name when display_name is absent
+    onSwitchBranch.mockResolvedValueOnce(undefined);
+    rerender(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...sampleWorktree,
+          projects: [
+            {
+              ...sampleWorktree.projects[0],
+              current_branch: 'main',
+            },
+          ],
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onSwitchBranch={onSwitchBranch}
+      />,
+    );
+    fireEvent.click(screen.getByText('api'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'detail.returnToBranchShort' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSwitchBranch).toHaveBeenLastCalledWith(
+      '/ws/worktrees/feat-mobile/projects/api',
+      'feat/mobile',
+    );
+  });
 });
