@@ -114,4 +114,37 @@ describe('AddProjectToWorktreeModal multi-select', () => {
     expect(screen.getByRole('checkbox', { name: 'erp.css.net' })).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'bpm.engine' })).not.toBeChecked();
   });
+
+  it('uses Lucide chevrons in tag view and responsive sheet/list classes', () => {
+    const taggedConfig: WorkspaceConfig = {
+      ...config,
+      tags: [{ id: 'web', name: 'Frontend', color: '#10b981' }],
+      projects: config.projects.map((p) =>
+        p.name === 'erp.finance.web.react' ? { ...p, tags: ['web'] } : p
+      ),
+    };
+
+    render(
+      <AddProjectToWorktreeModal
+        open={true}
+        onOpenChange={vi.fn()}
+        config={taggedConfig}
+        worktree={worktree}
+        onSubmit={vi.fn()}
+        adding={false}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.className).toContain('max-sm:bottom-0');
+
+    const flatList = screen.getByText('erp.css.net').closest('div.overflow-y-auto');
+    expect(flatList?.className).toContain('max-h-[45dvh]');
+    expect(flatList?.className).toContain('sm:max-h-[50vh]');
+
+    fireEvent.click(screen.getByRole('button', { name: 'addProject.viewByTag' }));
+    expect(document.body.textContent).not.toContain('▶');
+    expect(document.body.textContent).not.toContain('▼');
+    expect(screen.getByText('Frontend').parentElement?.querySelector('svg')).toBeTruthy();
+  });
 });

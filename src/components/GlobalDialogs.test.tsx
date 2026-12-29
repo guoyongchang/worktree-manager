@@ -109,4 +109,52 @@ describe('GlobalDialogs', () => {
 
     expect(screen.queryByText('app.wmsLoginTitle')).not.toBeInTheDocument();
   });
+
+  it('uses mobile-friendly input, theme link hover, and stacked footer in NgrokTokenDialog', () => {
+    render(
+      <GlobalDialogs
+        updater={updater}
+        share={makeShare({ showNgrokTokenDialog: true })}
+        showShortcutHelp={false}
+        onSetShowShortcutHelp={vi.fn()}
+        onOpenSettings={vi.fn()}
+        deleteConfirmWorktree={null}
+        onSetDeleteConfirmWorktree={vi.fn()}
+        onDeleteArchivedWorktree={vi.fn()}
+        deletingArchived={false}
+      />
+    );
+
+    const input = screen.getByPlaceholderText('ngrok authtoken');
+    expect(input.className).toContain('text-base');
+    expect(input.className).toContain('sm:text-sm');
+    expect(input.className).toContain('h-10');
+    expect(input.className).toContain('sm:h-9');
+
+    const settingsBtn = screen.getByRole('button', { name: 'settings.goToSettings' });
+    expect(settingsBtn.className).toContain('hover:text-[var(--color-accent-hover)]');
+    expect(settingsBtn.className).not.toContain('hover:text-blue-300');
+    expect(settingsBtn.parentElement?.className).toContain('flex-col');
+    expect(settingsBtn.parentElement?.className).toContain('sm:flex-row');
+  });
+
+  it('renders Lucide Lock icon instead of lock emoji in share disclaimer', () => {
+    render(
+      <GlobalDialogs
+        updater={updater}
+        share={makeShare({ showShareDisclaimer: true })}
+        showShortcutHelp={false}
+        onSetShowShortcutHelp={vi.fn()}
+        onOpenSettings={vi.fn()}
+        deleteConfirmWorktree={null}
+        onSetDeleteConfirmWorktree={vi.fn()}
+        onDeleteArchivedWorktree={vi.fn()}
+        deletingArchived={false}
+      />
+    );
+
+    const encryptionText = screen.getByText('share.disclaimerEncryption');
+    expect(document.body.textContent).not.toContain('🔒');
+    expect(encryptionText.parentElement?.querySelector('svg')).toBeTruthy();
+  });
 });
