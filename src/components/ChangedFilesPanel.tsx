@@ -8,7 +8,7 @@ import type { ChangedFile, FileDiff, ProjectStatus } from '../types';
 
 // ==================== Status helpers ====================
 
-const STATUS_COLORS: Record<string, string> = {
+export const STATUS_COLORS: Record<string, string> = {
     M: 'text-[var(--color-warning)]',
     A: 'text-[var(--color-success)]',
     D: 'text-[var(--color-error)]',
@@ -17,7 +17,7 @@ const STATUS_COLORS: Record<string, string> = {
     '?': 'text-[var(--color-text-muted)]',
 };
 
-const STATUS_LABELS: Record<string, string> = {
+export const STATUS_LABELS: Record<string, string> = {
     M: 'Modified',
     A: 'Added',
     D: 'Deleted',
@@ -26,16 +26,16 @@ const STATUS_LABELS: Record<string, string> = {
     '?': 'Untracked',
 };
 
-const STATUS_BG: Record<string, string> = {
-    M: 'bg-amber-500/10 border-amber-500/30',
-    A: 'bg-emerald-500/10 border-emerald-500/30',
+export const STATUS_BG: Record<string, string> = {
+    M: 'bg-[var(--color-warning)]/10 border-[var(--color-warning)]/30',
+    A: 'bg-[var(--color-success)]/10 border-[var(--color-success)]/30',
     D: 'bg-[var(--color-error)]/10 border-[var(--color-error)]/30',
     R: 'bg-[var(--color-accent)]/10 border-[var(--color-accent)]/30',
-    C: 'bg-sky-500/10 border-sky-500/30',
+    C: 'bg-[var(--color-accent)]/10 border-[var(--color-accent)]/30',
     '?': 'bg-[var(--color-text-muted)]/10 border-[var(--color-text-muted)]/30',
 };
 
-const STATUS_ORDER = ['M', 'A', 'D', 'R', 'C', '?'] as const;
+export const STATUS_ORDER = ['M', 'A', 'D', 'R', 'C', '?'] as const;
 type ChangedFileEntry = ChangedFile & { projectName: string };
 const CHANGED_FILE_MEMORY_KEY = 'worktree-manager.changed-files.last-selection.v1';
 const LARGE_DIFF_THRESHOLD = 400;
@@ -209,19 +209,19 @@ function collapseTree(node: TreeNode): void {
 
 // ==================== Diff computation ====================
 
-interface DiffLine {
+export interface DiffLine {
     type: 'same' | 'add' | 'remove' | 'empty';
     content: string;
     oldLine?: number;
     newLine?: number;
 }
 
-interface DiffPair {
+export interface DiffPair {
     left: DiffLine;
     right: DiffLine;
 }
 
-function computeSideBySideDiff(oldText: string, newText: string): DiffPair[] {
+export function computeSideBySideDiff(oldText: string, newText: string): DiffPair[] {
     const oldLines = oldText.split('\n');
     const newLines = newText.split('\n');
 
@@ -439,7 +439,7 @@ hljs.registerLanguage('properties', properties);
 hljs.registerLanguage('markdown', markdown);
 
 // File extension → hljs language mapping
-function detectLanguage(filePath: string): string | undefined {
+export function detectLanguage(filePath: string): string | undefined {
     const ext = filePath.split('.').pop()?.toLowerCase() || '';
     const map: Record<string, string> = {
         ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', mjs: 'javascript',
@@ -462,7 +462,7 @@ function detectLanguage(filePath: string): string | undefined {
 }
 
 // Highlight a single line using highlight.js — returns HTML string
-function highlightLine(line: string, lang: string | undefined): React.ReactNode {
+export function highlightLine(line: string, lang: string | undefined): React.ReactNode {
     if (!line || !lang) return line;
     try {
         const result = hljs.highlight(line, { language: lang, ignoreIllegals: true });
@@ -516,7 +516,7 @@ const DiffView: FC<{
         return (
             <div
                 className={`flex min-h-[1.6em] ${isChange
-                    ? side === 'left' ? 'bg-red-500/10' : 'bg-emerald-500/10'
+                    ? side === 'left' ? 'bg-[var(--color-error)]/10' : 'bg-[var(--color-success)]/10'
                     : isEmpty ? 'bg-[var(--color-bg-elevated)]/10' : ''
                     }`}
             >
@@ -553,7 +553,7 @@ const DiffView: FC<{
             <div className="sticky top-0 z-10 bg-[var(--color-bg-surface)]/95 backdrop-blur-sm border-b border-[var(--color-border)]/50 px-4 py-2 flex items-center gap-2">
                 <span className="text-xs font-mono text-[var(--color-text-secondary)]">{diff.file_path}</span>
                 {diff.is_new && (
-                    <span className="text-[10px] text-[var(--color-success)] px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30">New</span>
+                    <span className="text-[10px] text-[var(--color-success)] px-1.5 py-0.5 rounded bg-[var(--color-success)]/10 border border-[var(--color-success)]/30">New</span>
                 )}
                 {diff.is_deleted && (
                     <span className="text-[10px] text-[var(--color-error)] px-1.5 py-0.5 rounded bg-[var(--color-error)]/10 border border-[var(--color-error)]/30">Deleted</span>
