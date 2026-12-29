@@ -92,25 +92,26 @@ export const ToastProvider: FC<{ children: ReactNode }> = ({ children }) => {
   return (
     <ToastContext.Provider value={{ toast }}>
       {children}
-      <div className="fixed bottom-6 right-6 z-[9999] flex flex-col gap-2">
+      <div className="fixed bottom-6 right-6 max-sm:left-3 max-sm:right-3 max-sm:bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-[9999] flex flex-col gap-2">
         {toasts.map((t) => {
           const config = typeConfig[t.type];
           const Icon = config.icon;
           return (
             <div
               key={t.id}
-              className={`relative flex items-stretch border rounded-lg overflow-hidden shadow-lg max-w-sm ${config.bg} ${
+              className={`relative flex items-stretch border rounded-lg overflow-hidden shadow-lg max-w-sm max-sm:max-w-none ${config.bg} ${
                 t.exiting ? 'slide-out-to-right' : 'slide-in-from-bottom-4'
               }`}
             >
               {/* Left color bar */}
               <div className={`w-0.5 shrink-0 ${config.barColor}`} />
-              <div className="flex items-start gap-2.5 p-3 flex-1">
+              <div className="flex items-start gap-2.5 p-3 flex-1 min-w-0">
                 <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${config.iconColor}`} />
-                <p className="text-sm text-[var(--color-text-primary)] flex-1 break-words">{t.message}</p>
+                <p className="text-sm text-[var(--color-text-primary)] flex-1 break-words min-w-0">{t.message}</p>
                 <button
+                  type="button"
                   onClick={() => dismiss(t.id)}
-                  className="shrink-0 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] transition-colors"
+                  className="shrink-0 p-1 -m-1 text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] transition-colors"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>

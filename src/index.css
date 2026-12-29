@@ -608,7 +608,16 @@ button {
 }
 
 .animate-slide-in {
-  animation: slide-in-right 0.25s ease-out;
+  animation: slide-in-right 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
 }
 
 /* Mobile overscroll & touch optimizations */
@@ -616,6 +625,12 @@ button {
   body.browser {
     overscroll-behavior: none;
     -webkit-overflow-scrolling: touch;
+  }
+
+  body.browser input,
+  body.browser textarea,
+  body.browser select {
+    font-size: 16px;
   }
 
   /* Swipeable card reveal action */
