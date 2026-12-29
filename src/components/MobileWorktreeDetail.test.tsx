@@ -1,10 +1,21 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChangedFile, FileDiff } from '@/types';
 
 import { MobileWorktreeDetail } from './MobileWorktreeDetail';
 import { isProjectGitBusy, resetGitActionQueuesForTest } from '@/lib/gitActionQueue';
 
-const gitOpsPropsSpy = vi.hoisted(() => vi.fn());
+const { gitOpsPropsSpy, terminalPanelPropsSpy, getChangedFilesMock, getFileDiffMock } = vi.hoisted(() => ({
+  gitOpsPropsSpy: vi.fn(),
+  terminalPanelPropsSpy: vi.fn(),
+  getChangedFilesMock: vi.fn<(path: string) => Promise<ChangedFile[]>>(),
+  getFileDiffMock: vi.fn<(path: string, filePath: string) => Promise<FileDiff>>(),
+}));
+
+vi.mock('@/lib/backend', () => ({
+  getChangedFiles: getChangedFilesMock,
+  getFileDiff: getFileDiffMock,
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -33,7 +44,26 @@ vi.mock('./GitOperations', () => ({
 }));
 
 vi.mock('./TerminalPanel', () => ({
-  TerminalPanel: () => <div data-testid="terminal-panel" />,
+  TerminalPanel: (props: {
+    activeTerminalTab?: string | null;
+    activatedTerminals?: Set<string>;
+    mountedTerminals?: Set<string>;
+    onDuplicate?: (path: string) => void;
+  }) => {
+    terminalPanelPropsSpy(props);
+    return (
+      <div data-testid="terminal-panel">
+        {props.onDuplicate && props.activeTerminalTab && (
+          <button
+            type="button"
+            onClick={() => props.onDuplicate?.(props.activeTerminalTab!)}
+          >
+            terminal-duplicate
+          </button>
+        )}
+      </div>
+    );
+  },
 }));
 
 vi.mock('../lib/clipboard', () => ({
@@ -65,6 +95,18 @@ const sampleWorktree = {
 };
 
 describe('MobileWorktreeDetail', () => {
+  beforeEach(() => {
+    getChangedFilesMock.mockResolvedValue([]);
+    getFileDiffMock.mockResolvedValue({
+      file_path: '',
+      old_content: '',
+      new_content: '',
+      is_binary: false,
+      is_new: false,
+      is_deleted: false,
+    });
+  });
+
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
@@ -327,5 +369,156 @@ describe('MobileWorktreeDetail', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'detail.delete' }));
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('integrates Projects -> Changes (MobileChangedFilesView unified diff) -> Terminals 3-tab flow with separated terminal sets and onDuplicate wiring', async () => {
+    const multiProjectWorktree = {
+      ...sampleWorktree,
+      projects: [
+        {
+          ...sampleWorktree.projects[0],
+          uncommitted_count: 2,
+          has_uncommitted: true,
+        },
+        {
+          ...sampleWorktree.projects[0],
+          name: 'web',
+          path: '/ws/worktrees/feat-mobile/projects/web',
+          uncommitted_count: 1,
+          has_uncommitted: true,
+        },
+      ],
+    };
+
+    getChangedFilesMock.mockImplementation(async (projectPath: string) => {
+      if (projectPath === '/ws/worktrees/feat-mobile/projects/api') {
+        return [
+          { path: 'src/server.ts', status: 'M', staged: true },
+          { path: 'README.md', status: '?', staged: false },
+        ];
+      }
+      if (projectPath === '/ws/worktrees/feat-mobile/projects/web') {
+        return [{ path: 'src/web.ts', status: 'A', staged: false }];
+      }
+      return [];
+    });
+
+    getFileDiffMock.mockResolvedValue({
+      file_path: 'src/server.ts',
+      old_content: 'const port = 3000;\n',
+      new_content: 'const port = 8080;\n',
+      is_binary: false,
+      is_new: false,
+      is_deleted: false,
+    });
+
+    const activatedTerminals = new Set(['/ws/worktrees/feat-mobile/projects/api']);
+    const mountedTerminals = new Set([
+      '/ws/worktrees/feat-mobile/projects/api',
+      '/ws/worktrees/other/projects/api',
+    ]);
+    const onDuplicateTerminalTab = vi.fn();
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={multiProjectWorktree}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onOpenTerminalPanel={vi.fn()}
+        terminalTabs={[
+          {
+            path: '/ws/worktrees/feat-mobile/projects/api',
+            name: 'api',
+            isRoot: false,
+            isDuplicate: false,
+          },
+        ]}
+        activatedTerminals={activatedTerminals}
+        mountedTerminals={mountedTerminals}
+        activeTerminalTab="/ws/worktrees/feat-mobile/projects/api"
+        onDuplicateTerminalTab={onDuplicateTerminalTab}
+      />,
+    );
+
+    // 1. Projects tab: both project cards render; clicking api's M 2 chip switches to Changes tab pre-filtered to api
+    expect(screen.getByText('api')).toBeInTheDocument();
+    expect(screen.getByText('web')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.viewChanges(2)' }));
+
+    // 2. Changes tab: real MobileChangedFilesView mounts and shows api files, excluding web until All pill is tapped
+    await waitFor(() => {
+      expect(screen.getByText('server.ts')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('web.ts')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobileDiff.allProjects(3)' }));
+    expect(screen.getByText('web.ts')).toBeInTheDocument();
+
+    // Open unified diff viewer for src/server.ts
+    fireEvent.click(screen.getByText('server.ts'));
+    await waitFor(() => {
+      expect(getFileDiffMock).toHaveBeenCalledWith(
+        '/ws/worktrees/feat-mobile/projects/api',
+        'src/server.ts',
+      );
+      expect(screen.getByText('mobileDiff.backToFiles')).toBeInTheDocument();
+    });
+    const removedCode = screen.getByText(
+      (_, node) => node?.tagName === 'CODE' && node.textContent === 'const port = 3000;',
+    );
+    const addedCode = screen.getByText(
+      (_, node) => node?.tagName === 'CODE' && node.textContent === 'const port = 8080;',
+    );
+    expect(removedCode.closest('div')).toHaveClass('border-l-[var(--color-error)]');
+    expect(addedCode.closest('div')).toHaveClass('border-l-[var(--color-success)]');
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobileDiff.backToFiles' }));
+    expect(screen.getByText('server.ts')).toBeInTheDocument();
+
+    // 3. Terminals tab: renders TerminalPanel with strictly separated activatedTerminals & mountedTerminals and wired onDuplicate
+    fireEvent.click(screen.getByText('mobile.tabTerminals'));
+    expect(screen.getByTestId('terminal-panel')).toBeInTheDocument();
+
+    const lastCall = terminalPanelPropsSpy.mock.calls[terminalPanelPropsSpy.mock.calls.length - 1]?.[0];
+    expect(lastCall?.activatedTerminals).toBe(activatedTerminals);
+    expect(lastCall?.mountedTerminals).toBe(mountedTerminals);
+    expect(lastCall?.activatedTerminals.size).toBe(1);
+    expect(lastCall?.mountedTerminals.size).toBe(2);
+
+    fireEvent.click(screen.getByRole('button', { name: 'terminal-duplicate' }));
+    expect(onDuplicateTerminalTab).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api');
+  });
+
+  it('navigates from clean MobileChangedFilesView open-in-terminal action directly to Terminals tab', async () => {
+    const onOpenTerminalPanel = vi.fn();
+    getChangedFilesMock.mockResolvedValue([]);
+
+    render(
+      <MobileWorktreeDetail
+        selectedWorktree={{
+          ...sampleWorktree,
+          projects: [
+            {
+              ...sampleWorktree.projects[0],
+              uncommitted_count: 1,
+              has_uncommitted: true,
+            },
+          ],
+        }}
+        mainWorkspace={null}
+        onBack={vi.fn()}
+        onOpenTerminalPanel={onOpenTerminalPanel}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.viewChanges(1)' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('mobileDiff.noChanges')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'detail.openInTerminal' }));
+    expect(onOpenTerminalPanel).toHaveBeenCalledWith('/ws/worktrees/feat-mobile/projects/api');
+    expect(screen.getByText('mobile.noTerminalsOpen')).toBeInTheDocument();
   });
 });

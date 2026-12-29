@@ -23,6 +23,7 @@ export { ToastProvider, useToast, ToastNoticeBridge } from './Toast';
 export { GlobalDialogs } from './GlobalDialogs';
 export { MobileWorktreeList } from './MobileWorktreeList';
 export { MobileWorktreeDetail } from './MobileWorktreeDetail';
+export { MobileChangedFilesView } from './MobileChangedFilesView';
 export { WorkspaceCell } from './WorkspaceCell';
 export { WorkspaceGrid } from './WorkspaceGrid';
 export { TunnelRouteSelector } from './TunnelRouteSelector';

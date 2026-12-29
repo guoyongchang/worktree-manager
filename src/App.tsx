@@ -429,6 +429,7 @@ function App() {
                   onCloseTerminalTab={terminalHook.handleCloseTerminalTab}
                   onReorderTerminalTabs={terminalHook.reorderTerminalTabs}
                   onCloseAllTerminalTabs={terminalHook.handleCloseAllTerminalTabs}
+                  onDuplicateTerminalTab={terminalHook.handleDuplicateTerminal}
                   clientId={terminalHook.clientId}
                   voiceStatus={voice.voiceStatus}
                   voiceError={voice.voiceError}

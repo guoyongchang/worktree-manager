@@ -328,6 +328,7 @@ export function WorkspaceCell({ initialWorkspacePath, closable, onClose }: Works
               onCloseTab={terminalHook.handleCloseTerminalTab}
               onCloseAllTabs={terminalHook.handleCloseAllTerminalTabs}
               onReorderTabs={terminalHook.reorderTerminalTabs}
+              onDuplicate={terminalHook.handleDuplicateTerminal}
               onToggle={terminalHook.handleToggleTerminal}
               onCollapse={() => terminalHook.setTerminalVisible(false)}
               fullscreenMode={terminalFullscreen}

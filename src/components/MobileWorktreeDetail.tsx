@@ -19,6 +19,7 @@ import {
     X,
 } from 'lucide-react';
 import { TerminalPanel } from './TerminalPanel';
+import { MobileChangedFilesView } from './MobileChangedFilesView';
 import { copyText } from '../lib/clipboard';
 import {
     enqueueProjectGitAction,
@@ -83,6 +84,7 @@ interface MobileWorktreeDetailProps {
     onCloseTerminalTab?: (path: string) => void;
     onReorderTerminalTabs?: (orderedPaths: string[]) => void;
     onCloseAllTerminalTabs?: () => void;
+    onDuplicateTerminalTab?: (path: string) => void;
     clientId?: string;
     voiceStatus?: VoiceStatus;
     voiceError?: string | null;
@@ -139,6 +141,7 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
     onCloseTerminalTab,
     onReorderTerminalTabs,
     onCloseAllTerminalTabs,
+    onDuplicateTerminalTab,
     clientId,
     voiceStatus,
     voiceError,
@@ -647,17 +650,12 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                 onOpenTerminal: openTerminalForProject,
                             })
                         ) : (
-                            <div className="h-full flex flex-col items-center justify-center text-[var(--color-text-muted)] text-sm px-6 text-center">
-                                <FileDiff className="w-8 h-8 mb-2 text-[var(--color-text-muted)]" />
-                                <p>
-                                    {totalUncommitted > 0
-                                        ? t('mobile.viewChanges', {
-                                            count: totalUncommitted,
-                                            defaultValue: `查看变更 (${totalUncommitted})`,
-                                        })
-                                        : t('mobileDiff.noChanges', '工作区干净，暂无未提交变更')}
-                                </p>
-                            </div>
+                            <MobileChangedFilesView
+                                projects={selectedWorktree.projects}
+                                selectedProjectPath={selectedChangesProjectPath}
+                                onSelectProjectPath={setSelectedChangesProjectPath}
+                                onOpenTerminal={openTerminalForProject}
+                            />
                         )}
                     </div>
                 )}
@@ -706,6 +704,7 @@ export const MobileWorktreeDetail: FC<MobileWorktreeDetailProps> = ({
                                     onCloseTab={(path) => onCloseTerminalTab?.(path)}
                                     onReorderTabs={onReorderTerminalTabs}
                                     onCloseAllTabs={() => onCloseAllTerminalTabs?.()}
+                                    onDuplicate={onDuplicateTerminalTab}
                                     onToggle={() => { }}
                                     onCollapse={toggleTerminalFullscreen}
                                     voiceStatus={voiceStatus}
