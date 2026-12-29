@@ -13,6 +13,7 @@ import {
   TerminalIcon,
   ChevronIcon,
   ChevronDownIcon,
+  CheckIcon,
   CloseIcon,
   MaximizeIcon,
   RestoreIcon,
@@ -220,8 +221,8 @@ const FloatingMicButton: FC<{
     <button
       ref={btnRef}
       className={`z-20 w-12 h-12 rounded-full flex items-center justify-center backdrop-blur-sm touch-none ${isRecording
-        ? 'bg-[var(--color-error)]/70 border-2 border-[var(--color-error)] shadow-[0_0_12px_rgba(239,68,68,0.5)] animate-pulse'
-        : 'bg-[var(--color-bg-surface)]/70 border-2 border-green-500/60'
+        ? 'bg-[var(--color-error)] border-2 border-[var(--color-error)] text-[var(--color-error-fg)] shadow-lg animate-pulse'
+        : 'bg-[var(--color-bg-elevated)]/95 border-2 border-[var(--color-success)]/60 text-[var(--color-success)] shadow-lg'
         }`}
       style={style}
       onTouchStart={handleTouchStart}
@@ -229,7 +230,7 @@ const FloatingMicButton: FC<{
       onTouchEnd={handleTouchEnd}
       aria-label={isRecording ? t('terminal.releaseToStopRecord') : t('terminal.holdToRecord')}
     >
-      <MicIcon className={`w-5 h-5 ${isRecording ? 'text-[var(--color-error)]' : 'text-white'}`} />
+      <MicIcon className="w-5 h-5" />
     </button>
   );
 };
@@ -260,8 +261,8 @@ function getVoiceButtonTitle(
 function getVoiceButtonClass(voiceStatus: VoiceStatus, voiceWarning?: string | null): string {
   switch (voiceStatus) {
     case 'recording': return 'text-[var(--color-error)] hover:bg-[var(--color-error)]/10';
-    case 'ready': return 'text-green-400 hover:bg-green-900/30';
-    case 'error': return voiceWarning ? 'text-yellow-400 hover:bg-[var(--color-bg-elevated)]' : 'text-[var(--color-error)] hover:bg-[var(--color-bg-elevated)]';
+    case 'ready': return 'text-[var(--color-success)] hover:bg-[var(--color-success)]/15';
+    case 'error': return voiceWarning ? 'text-[var(--color-warning)] hover:bg-[var(--color-bg-elevated)]' : 'text-[var(--color-error)] hover:bg-[var(--color-bg-elevated)]';
     default: return 'text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]';
   }
 }
@@ -507,9 +508,9 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
         </div>
       )}
       {/* Header with tabs */}
-      <div className={`flex ${visible ? 'items-start' : 'items-center'} bg-[var(--color-bg-surface)] select-none shrink-0 border-b border-[var(--color-border)]/50`}>
+      <div className={`flex ${visible ? 'items-start' : 'items-center'} bg-[var(--color-bg-surface)] select-none shrink-0 border-b border-[var(--color-border)]/50 max-sm:min-h-10`}>
         <div
-          className="flex items-center gap-2 px-3 py-1.5 text-sm text-[var(--color-text-secondary)] cursor-pointer hover:bg-[var(--color-bg-elevated)]/50 transition-colors"
+          className="flex items-center gap-2 px-3 py-1.5 max-sm:min-h-10 text-sm text-[var(--color-text-secondary)] cursor-pointer hover:bg-[var(--color-bg-elevated)]/50 transition-colors"
           onClick={onToggle}
           role="button"
           aria-label={visible ? t('terminal.collapsePanel') : t('terminal.expandPanel')}
@@ -519,14 +520,14 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
           <span className="relative">
             <TerminalIcon className="w-4 h-4" />
             {activatedTerminals.size > 1 && (
-              <span className="absolute -top-1.5 -right-2 min-w-[14px] h-[14px] rounded-full bg-blue-600 text-[9px] text-white font-bold flex items-center justify-center px-0.5 leading-none">
+              <span className="absolute -top-1.5 -right-2 min-w-[14px] h-[14px] rounded-full bg-[var(--color-accent)] text-[9px] text-[var(--color-accent-fg)] font-bold flex items-center justify-center px-0.5 leading-none">
                 {activatedTerminals.size}
               </span>
             )}
           </span>
           <ChevronIcon expanded={visible} className="w-3 h-3 text-[var(--color-text-muted)]" />
         </div>
-        <div className={`flex-1 min-w-0 ${visible ? 'max-h-24 overflow-y-auto' : 'overflow-x-auto scrollbar-thin scrollbar-thumb-slate-600'}`}>
+        <div className={`flex-1 min-w-0 scrollbar-none ${visible ? 'max-h-24 overflow-y-auto' : 'overflow-x-auto'}`}>
           <div className={`flex items-center gap-0.5 px-1 ${visible ? 'flex-wrap py-0.5' : ''}`}>
             {terminalTabs.map(tab => {
               const isActive = activeTerminalTab === tab.path;
@@ -560,7 +561,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     setDraggingPath(null);
                     setDropPath(null);
                   }}
-                  className={`group px-2 py-1.5 text-xs font-medium whitespace-nowrap rounded-t transition-colors flex items-center gap-1 shrink-0 ${onReorderTabs && visible && !IS_MOBILE ? 'cursor-grab' : 'cursor-pointer'} ${draggingPath === tab.path ? 'opacity-40' : ''} ${dropPath === tab.path && draggingPath && draggingPath !== tab.path ? 'ring-1 ring-[var(--color-accent)]' : ''} ${isActive
+                  className={`group px-2 py-1.5 max-sm:px-2.5 max-sm:py-2 text-xs font-medium whitespace-nowrap rounded-t transition-colors flex items-center gap-1 shrink-0 ${onReorderTabs && visible && !IS_MOBILE ? 'cursor-grab' : 'cursor-pointer'} ${draggingPath === tab.path ? 'opacity-40' : ''} ${dropPath === tab.path && draggingPath && draggingPath !== tab.path ? 'ring-1 ring-[var(--color-accent)]' : ''} ${isActive
                     ? 'bg-[var(--color-bg-base)] text-[var(--color-accent)] border-t border-l border-r border-[var(--color-border)]'
                     : isActivated
                       ? 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]/50'
@@ -592,7 +593,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                         <TooltipTrigger asChild>
                           <span
                             data-tab-close=""
-                            className={`w-5 h-5 ml-1 flex items-center justify-center rounded-full transition-colors ${terminalRefsMap.current.get(tab.path)?.isInitializing()
+                            className={`w-5 h-5 max-sm:w-6 max-sm:h-6 ml-1 flex items-center justify-center rounded-full transition-colors ${terminalRefsMap.current.get(tab.path)?.isInitializing()
                               ? 'opacity-40 cursor-not-allowed'
                               : 'hover:bg-[var(--color-border)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] cursor-pointer'
                             }`}
@@ -641,7 +642,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={() => onOpenInEditor(activePath, editorId)}
-                        className="p-1 rounded text-[var(--color-text-secondary)] hover:text-blue-300 hover:bg-[var(--color-bg-elevated)]/60 transition-colors"
+                        className="p-1 max-sm:p-1.5 rounded text-[var(--color-text-secondary)] hover:text-[var(--color-accent)] hover:bg-[var(--color-bg-elevated)]/60 transition-colors"
                       >
                         <EditorIcon editorId={editorId} className="w-3.5 h-3.5" />
                       </button>
@@ -656,7 +657,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={() => onRevealInFinder(activePath)}
-                        className="p-1 rounded text-[var(--color-text-secondary)] hover:text-blue-300 hover:bg-[var(--color-bg-elevated)]/60 transition-colors"
+                        className="p-1 max-sm:p-1.5 rounded text-[var(--color-text-secondary)] hover:text-[var(--color-accent)] hover:bg-[var(--color-bg-elevated)]/60 transition-colors"
                       >
                         <FolderOpenIcon className="w-3.5 h-3.5" />
                       </button>
@@ -668,7 +669,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
               <button
                 className={`terminal-badge-marquee text-xs px-2.5 py-0.5 rounded-md max-w-[160px] overflow-hidden cursor-pointer transition-colors ${
                   badgeCopied
-                    ? 'text-green-200 bg-green-500/20 border border-green-400/40'
+                    ? 'text-[var(--color-success)] bg-[var(--color-success)]/15 border border-[var(--color-success)]/30'
                     : 'text-[var(--color-accent)] bg-[var(--color-accent)]/20 border border-[var(--color-accent)]/30 hover:bg-[var(--color-accent)]/30 hover:text-[var(--color-accent)] hover:border-[var(--color-accent)]/50 active:bg-[var(--color-accent)]/40'
                 }`}
                 onClick={() => {
@@ -680,8 +681,9 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                 }}
                 title={selectedWorktreeName}
               >
-                <span className="inline-block whitespace-nowrap">
-                  {badgeCopied ? `✓ ${t('common.copied')}` : selectedWorktreeName}
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  {badgeCopied && <CheckIcon className="w-3 h-3 shrink-0" />}
+                  {badgeCopied ? t('common.copied') : selectedWorktreeName}
                 </span>
               </button>
             </div>
@@ -696,7 +698,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                   <TooltipTrigger asChild>
                     <button
                       onClick={(e) => { e.stopPropagation(); onCloseAllTabs(); }}
-                      className="p-1.5 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
+                      className="p-1.5 max-sm:p-2 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
                       aria-label={t('terminal.closeAllTerminals')}
                     >
                       <CloseIcon className="w-3.5 h-3.5" />
@@ -713,7 +715,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={(e) => { e.stopPropagation(); terminalRefsMap.current.get(activeTerminalTab ?? '')?.scrollToCommand('prev'); }}
-                        className="p-1.5 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
+                        className="p-1.5 max-sm:p-2 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
                         aria-label={t('terminal.prevCommand')}
                       >
                         <ChevronUp className="w-3.5 h-3.5" />
@@ -727,7 +729,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={(e) => { e.stopPropagation(); terminalRefsMap.current.get(activeTerminalTab ?? '')?.scrollToCommand('next'); }}
-                        className="p-1.5 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
+                        className="p-1.5 max-sm:p-2 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
                         aria-label={t('terminal.nextCommand')}
                       >
                         <ChevronDown className="w-3.5 h-3.5" />
@@ -743,7 +745,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                 <TooltipTrigger asChild>
                   <button
                     onClick={(e) => { e.stopPropagation(); handleSearchToggle(); }}
-                    className={`p-1.5 rounded transition-colors ${
+                    className={`p-1.5 max-sm:p-2 rounded transition-colors ${
                       searchOpen ? 'text-[var(--color-accent)] bg-[var(--color-accent)]/10' : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]'
                     }`}
                     aria-label={t('terminal.search')}
@@ -768,15 +770,15 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                           onToggleVoice?.();
                         }
                       }}
-                      className={`p-1.5 rounded transition-colors relative ${getVoiceButtonClass(voiceStatus, voiceWarning)}`}
+                      className={`p-1.5 max-sm:p-2 rounded transition-colors relative ${getVoiceButtonClass(voiceStatus, voiceWarning)}`}
                       aria-label={t('terminal.voiceOff')}
                     >
                       <MicIcon className="w-3.5 h-3.5" />
                       {voiceStatus === 'recording' && (
-                        <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full animate-pulse bg-red-500" />
+                        <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full animate-pulse bg-[var(--color-error)]" />
                       )}
                       {voiceStatus === 'ready' && (
-                        <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-green-500" />
+                        <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[var(--color-success)]" />
                       )}
                     </button>
                   </TooltipTrigger>
@@ -791,7 +793,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={(e) => { e.stopPropagation(); onSetFullscreenMode(isVerticalFullscreen ? false : 'vertical'); }}
-                        className={`p-1.5 rounded transition-colors ${isVerticalFullscreen ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]' : 'hover:bg-[var(--color-bg-elevated)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]'}`}
+                        className={`p-1.5 max-sm:p-2 rounded transition-colors ${isVerticalFullscreen ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]' : 'hover:bg-[var(--color-bg-elevated)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]'}`}
                         aria-label={isVerticalFullscreen ? t('terminal.exitFullscreen') : t('terminal.verticalFullscreen')}
                       >
                         <VerticalExpandIcon className="w-3.5 h-3.5" />
@@ -805,7 +807,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     <TooltipTrigger asChild>
                       <button
                         onClick={(e) => { e.stopPropagation(); onSetFullscreenMode(isFullscreen ? false : 'full'); }}
-                        className={`p-1.5 rounded transition-colors ${isFullscreen ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]' : 'hover:bg-[var(--color-bg-elevated)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]'}`}
+                        className={`p-1.5 max-sm:p-2 rounded transition-colors ${isFullscreen ? 'bg-[var(--color-accent)]/20 text-[var(--color-accent)]' : 'hover:bg-[var(--color-bg-elevated)] text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]'}`}
                         aria-label={isFullscreen ? t('terminal.exitFullscreen') : t('terminal.fullscreen')}
                       >
                         {isFullscreen ? (
@@ -825,7 +827,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                   <TooltipTrigger asChild>
                     <button
                       onClick={(e) => { e.stopPropagation(); onToggleFullscreen(); }}
-                      className="p-1.5 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
+                      className="p-1.5 max-sm:p-2 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
                       aria-label={isAnyFullscreen ? t('terminal.exitFullscreen') : t('terminal.fullscreen')}
                     >
                       {isAnyFullscreen ? (
@@ -845,7 +847,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                   <TooltipTrigger asChild>
                     <button
                       onClick={(e) => { e.stopPropagation(); onCollapse(); }}
-                      className="p-1.5 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
+                      className="p-1.5 max-sm:p-2 hover:bg-[var(--color-bg-elevated)] rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] transition-colors"
                       aria-label={t('terminal.collapsePanel')}
                     >
                       <ChevronDownIcon className="w-3.5 h-3.5" />
@@ -1005,10 +1007,10 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
 
         {/* 移动端 Web 录音指示器 + 暂存区卡片 */}
         {voiceStatus === 'recording' && IS_MOBILE_WEB && (
-          <div className="absolute bottom-20 left-2 right-2 z-15 rounded-xl bg-[var(--color-bg-surface)]/95 border border-[var(--color-border)]/50 p-3 shadow-2xl backdrop-blur-sm">
+          <div className="absolute bottom-20 left-2 right-2 z-15 rounded-lg bg-[var(--color-bg-surface)]/95 border border-[var(--color-border)]/50 p-3 shadow-2xl backdrop-blur-sm">
             {/* 录音中标题 — 始终显示 */}
             <div className="flex items-center gap-2 mb-1">
-              <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-[var(--color-error)] animate-pulse" />
               <span className="text-[10px] text-[var(--color-error)] font-medium uppercase tracking-wider">{t('terminal.recordingHint')}</span>
             </div>
 

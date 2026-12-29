@@ -1,4 +1,4 @@
-import { type FC, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type FC, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ArchiveIcon, EditorIcon, TerminalAppIcon } from './Icons';
@@ -17,7 +17,7 @@ interface ContextMenuProps {
 function useClampedMenuPosition(x: number, y: number, layoutKey: string) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -46,7 +46,7 @@ export const WorktreeContextMenu: FC<ContextMenuProps> = ({
     >
       <div
         ref={menuRef}
-        className="absolute bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg shadow-lg py-1 min-w-[180px]"
+        className="absolute bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg shadow-lg py-1 min-w-[180px] max-w-[calc(100vw-16px)]"
         style={{ left: pos.left, top: pos.top }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -68,7 +68,7 @@ export const WorktreeContextMenu: FC<ContextMenuProps> = ({
             <div className="border-t border-[var(--color-border)] my-1" />
             <button
               onClick={onArchive}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <ArchiveIcon className="w-4 h-4" />
               {t('contextMenu.archive')}
@@ -137,7 +137,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
     >
       <div
         ref={menuRef}
-        className="absolute bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg shadow-lg py-1 min-w-[180px]"
+        className="absolute bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-lg shadow-lg py-1 min-w-[180px] max-w-[calc(100vw-16px)]"
         style={{ left: pos.left, top: pos.top }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -145,7 +145,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
           <>
             <button
               onClick={() => openName('duplicate')}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
@@ -154,7 +154,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
             </button>
             <button
               onClick={() => openName('rename')}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
@@ -164,7 +164,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
             <div className="border-t border-[var(--color-border)] my-1" />
             <button
               onClick={onCloseTab}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M6 18L18 6M6 6l12 12" />
@@ -173,7 +173,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
             </button>
             <button
               onClick={onCloseOtherTabs}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25" />
@@ -182,7 +182,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
             </button>
             <button
               onClick={onCloseAllTabs}
-              className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
+              className="w-full px-3 py-1.5 max-sm:py-2.5 text-left text-sm text-[var(--color-text-primary)] hover:bg-[var(--color-bg-elevated)] flex items-center gap-2 transition-colors"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M6 18L18 6M6 6l12 12" />
@@ -209,7 +209,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
                   setMode('menu');
                 }
               }}
-              className="w-full rounded border border-[var(--color-border)] bg-[var(--color-bg-base)] px-2 py-1 text-xs text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)]"
+              className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg-base)] px-2 py-1 text-base sm:text-xs text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)]"
               aria-label={t('contextMenu.tabName')}
             />
             <div className="flex justify-end gap-2">
@@ -223,7 +223,7 @@ export const TerminalTabContextMenu: FC<TerminalTabContextMenuProps> = ({
               <button
                 type="submit"
                 disabled={!draft.trim()}
-                className="px-2 py-1 text-xs rounded bg-[var(--color-accent)] text-white disabled:opacity-40"
+                className="px-2 py-1 text-xs rounded-md bg-[var(--color-accent)] text-[var(--color-accent-fg)] disabled:opacity-40"
               >
                 {t('common.confirm')}
               </button>
@@ -255,9 +255,10 @@ const AppPickerPopover: FC<AppPickerPopoverProps> = ({ anchorRect, items, onSele
   const rows = Math.ceil(items.length / 3);
   const popoverHeight = rows * 36 + 8;
   // Right-align: popover's right edge = button's right edge
-  const left = Math.max(8, anchorRect.right - popoverWidth);
+  const left = Math.max(8, Math.min(anchorRect.right - popoverWidth, window.innerWidth - popoverWidth - 8));
   const spaceBelow = window.innerHeight - anchorRect.bottom;
-  const top = spaceBelow >= popoverHeight + 8 ? anchorRect.bottom + 4 : anchorRect.top - popoverHeight - 4;
+  const rawTop = spaceBelow >= popoverHeight + 8 ? anchorRect.bottom + 4 : anchorRect.top - popoverHeight - 4;
+  const top = Math.max(8, Math.min(rawTop, window.innerHeight - popoverHeight - 8));
 
   useEffect(() => {
     let removeListener: (() => void) | undefined;

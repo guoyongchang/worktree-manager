@@ -1,7 +1,17 @@
-import { render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Terminal } from './Terminal';
+
+const tSpy = vi.hoisted(() =>
+  vi.fn((key: string, opts?: string | { defaultValue?: string }) => {
+    if (typeof opts === 'string') return opts;
+    if (opts && typeof opts === 'object' && typeof opts.defaultValue === 'string') {
+      return opts.defaultValue;
+    }
+    return key;
+  }),
+);
 
 const callBackend = vi.hoisted(() => vi.fn());
 const mockWsManager = vi.hoisted(() => ({
@@ -46,7 +56,7 @@ const mockAdapter = {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: tSpy,
   }),
 }));
 
@@ -96,7 +106,22 @@ describe('Terminal', () => {
     }) as typeof requestAnimationFrame;
   });
 
+  const origInnerWidth = window.innerWidth;
+  const origVisualViewport = window.visualViewport;
+
   afterEach(() => {
+    delete (window as Window & { ontouchstart?: unknown }).ontouchstart;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: origInnerWidth,
+    });
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      writable: true,
+      value: origVisualViewport,
+    });
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -263,5 +288,112 @@ describe('Terminal', () => {
     expect(mockAdapter.paste).toHaveBeenCalledWith('single[201~cmd0m', {
       forceBracketed: false,
     });
+  });
+
+  it('renders MobileTerminalToolbar with fixed Resize contrast, theme tokens, and i18n fallback labels', async () => {
+    Object.defineProperty(window, 'ontouchstart', {
+      configurable: true,
+      value: () => {},
+    });
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 375,
+    });
+
+    render(<Terminal cwd="F:/repo" visible />);
+
+    const resizeBtn = await screen.findByRole('button', { name: 'Resize' });
+    const debugBtn = screen.getByRole('button', { name: 'Debug' });
+    const escBtn = screen.getByRole('button', { name: 'Esc' });
+    const tabBtn = screen.getByRole('button', { name: 'Tab' });
+
+    expect(tSpy).toHaveBeenCalledWith('terminal.mobileResize', 'Resize');
+    expect(tSpy).toHaveBeenCalledWith('terminal.mobileDebug', 'Debug');
+
+    // Resize button contrast fix + design system 6px radius & 32px target
+    expect(resizeBtn.className).toContain('bg-[var(--color-accent)]/15');
+    expect(resizeBtn.className).toContain('text-[var(--color-accent)]');
+    expect(resizeBtn.className).toContain('border-[var(--color-accent)]/30');
+    expect(resizeBtn.className).toContain('rounded-md');
+    expect(resizeBtn.className).toContain('min-h-8');
+    expect(resizeBtn.className).not.toContain('bg-[var(--color-accent)]/80');
+
+    // Debug button theme tokens (no hardcoded amber)
+    expect(debugBtn.className).toContain('bg-[var(--color-warning)]/15');
+    expect(debugBtn.className).toContain('text-[var(--color-warning)]');
+    expect(debugBtn.className).not.toContain('amber-');
+
+    // Standard key theme tokens
+    expect(tabBtn.className).toContain('bg-[var(--color-bg-elevated)]');
+    expect(tabBtn.className).toContain('text-[var(--color-text-secondary)]');
+    expect(tabBtn.className).toContain('border-[var(--color-border)]');
+    expect(tabBtn.className).toContain('rounded-md');
+
+    // Confirm key: first tap enters pending warning state, second tap sends & shows i18n toast
+    fireEvent.click(escBtn);
+    expect(escBtn.className).toContain('bg-[var(--color-warning)]/20');
+    expect(escBtn.className).toContain('text-[var(--color-warning)]');
+    expect(escBtn.className).not.toContain('yellow-');
+
+    fireEvent.click(escBtn);
+    expect(mockWsManager.writePty).toHaveBeenCalledWith('pty-F:-repo', '\x1b');
+    expect(tSpy).toHaveBeenCalledWith('terminal.mobileKeySent', {
+      key: 'Esc',
+      defaultValue: 'Esc sent',
+    });
+    const toast = screen.getByText('Esc sent');
+    expect(toast.className).toContain('bg-[var(--color-bg-elevated)]');
+    expect(toast.className).toContain('border-[var(--color-success)]/40');
+    expect(toast.className).toContain('text-[var(--color-success)]');
+  });
+
+  it('subscribes to window.visualViewport resize on mobile to keep terminal size synced', async () => {
+    Object.defineProperty(window, 'ontouchstart', {
+      configurable: true,
+      value: () => {},
+    });
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 375,
+    });
+
+    const vvTarget = new EventTarget();
+    const addSpy = vi.spyOn(vvTarget, 'addEventListener');
+    const removeSpy = vi.spyOn(vvTarget, 'removeEventListener');
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      writable: true,
+      value: vvTarget,
+    });
+
+    const { unmount } = render(<Terminal cwd="F:/repo" visible />);
+
+    await waitFor(() => {
+      expect(addSpy).toHaveBeenCalledWith('resize', expect.any(Function));
+    });
+    await waitFor(() => {
+      expect(callBackend).toHaveBeenCalledWith('pty_resize', expect.any(Object));
+    });
+
+    callBackend.mockClear();
+    mockAdapter.cols = 44;
+    mockAdapter.rows = 12;
+
+    act(() => {
+      vvTarget.dispatchEvent(new Event('resize'));
+    });
+
+    await waitFor(() => {
+      expect(callBackend).toHaveBeenCalledWith('pty_resize', {
+        sessionId: 'pty-F:-repo',
+        cols: 44,
+        rows: 12,
+      });
+    });
+
+    unmount();
+    expect(removeSpy).toHaveBeenCalledWith('resize', expect.any(Function));
   });
 });

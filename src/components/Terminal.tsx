@@ -74,9 +74,17 @@ function MobileTerminalToolbar({
   onResize?: () => void;
   onDebug?: () => void;
 }) {
+  const { t } = useTranslation();
   const [pendingBtn, setPendingBtn] = useState<string | null>(null);
   const [sentToast, setSentToast] = useState<string | null>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   // Click outside toolbar / timeout clears pending state
   useEffect(() => {
@@ -96,7 +104,11 @@ function MobileTerminalToolbar({
 
   const showSentToast = (label: string) => {
     setSentToast(label);
-    setTimeout(() => setSentToast(null), 800);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setSentToast(null);
+    }, 800);
   };
 
   const handleBtn = (btn: typeof TOOLBAR_BUTTONS[0]) => {
@@ -128,10 +140,10 @@ function MobileTerminalToolbar({
         <button
           key={btn.label}
           onClick={() => handleBtn(btn)}
-          className={`shrink-0 px-2.5 py-1 rounded-full text-xs font-medium select-none touch-manipulation transition-colors ${
+          className={`shrink-0 rounded-md min-h-8 px-2.5 text-xs font-medium select-none touch-manipulation transition-colors ${
             pendingBtn === btn.label
-              ? 'bg-yellow-600/90 text-yellow-100 ring-1 ring-yellow-400'
-              : 'bg-[var(--color-bg-elevated)]/80 text-[var(--color-text-secondary)] active:bg-[var(--color-border)]'
+              ? 'bg-[var(--color-warning)]/20 text-[var(--color-warning)] ring-1 ring-[var(--color-warning)]/50 border border-[var(--color-warning)]/40'
+              : 'bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)] border border-[var(--color-border)] active:bg-[var(--color-border)]'
           }`}
         >
           {btn.label}
@@ -143,9 +155,9 @@ function MobileTerminalToolbar({
             (document.activeElement as HTMLElement)?.blur();
             onResize();
           }}
-          className="shrink-0 px-2.5 py-1 rounded-full bg-[var(--color-accent)]/80 text-[var(--color-accent)] text-xs font-medium active:bg-[var(--color-accent)] select-none touch-manipulation"
+          className="shrink-0 rounded-md min-h-8 px-2.5 bg-[var(--color-accent)]/15 text-[var(--color-accent)] border border-[var(--color-accent)]/30 active:bg-[var(--color-accent)]/25 text-xs font-medium select-none touch-manipulation transition-colors"
         >
-          Resize
+          {t('terminal.mobileResize', 'Resize')}
         </button>
       )}
       {onDebug && (
@@ -154,14 +166,14 @@ function MobileTerminalToolbar({
             (document.activeElement as HTMLElement)?.blur();
             onDebug();
           }}
-          className="shrink-0 px-2.5 py-1 rounded-full bg-amber-700/80 text-amber-200 text-xs font-medium active:bg-amber-600 select-none touch-manipulation"
+          className="shrink-0 rounded-md min-h-8 px-2.5 bg-[var(--color-warning)]/15 text-[var(--color-warning)] border border-[var(--color-warning)]/30 active:bg-[var(--color-warning)]/25 text-xs font-medium select-none touch-manipulation transition-colors"
         >
-          Debug
+          {t('terminal.mobileDebug', 'Debug')}
         </button>
       )}
       {sentToast && (
-        <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[100] px-4 py-2 rounded-lg bg-[var(--color-success)]/95 text-[var(--color-text-primary)] text-sm font-medium shadow-lg pointer-events-none animate-pulse">
-          {sentToast} sent
+        <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[100] px-4 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-success)]/40 text-[var(--color-success)] text-sm font-medium shadow-lg pointer-events-none animate-pulse">
+          {t('terminal.mobileKeySent', { key: sentToast, defaultValue: `${sentToast} sent` })}
         </div>
       )}
     </div>
@@ -1116,6 +1128,26 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
     };
   }, [visible, scheduleResize]);
 
+  // Mobile: subscribe to visualViewport resize so opening/closing the virtual keyboard
+  // keeps terminal cols/rows synced with the visible viewport.
+  useEffect(() => {
+    if (!isMobile || typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onViewportResize = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        handleResizeRef.current(false);
+      }, 120);
+    };
+    vv.addEventListener('resize', onViewportResize);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      vv.removeEventListener('resize', onViewportResize);
+    };
+  }, [isMobile]);
+
   // Cleanup on unmount — stop reading only (PTY sessions persist like tmux)
   useEffect(() => {
     return () => {
@@ -1174,7 +1206,7 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
                       initializedRef.current = false;
                       initPty();
                     }}
-                    className="mt-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-medium rounded-lg transition-colors"
+                    className="mt-2 px-4 py-2 bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] text-[var(--color-accent-fg)] text-sm font-medium rounded-lg transition-colors"
                   >
                     Retry
                   </button>
@@ -1187,8 +1219,8 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
         {/* WS connection status overlay (browser mode only) */}
         {!isTauri() && !wsConnected && (
           <div className="absolute inset-0 flex items-end justify-center pointer-events-none z-10 pb-3">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-900/80 backdrop-blur-sm border border-amber-700/50 text-[var(--color-warning)] text-xs font-medium shadow-lg pointer-events-auto">
-              <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--color-bg-elevated)]/95 backdrop-blur-sm border border-[var(--color-warning)]/40 text-[var(--color-warning)] text-xs font-medium shadow-lg pointer-events-auto">
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--color-warning)] animate-pulse" />
               Reconnecting...
             </div>
           </div>
@@ -1249,19 +1281,19 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
               className="fixed inset-0 z-50"
               onClick={handleCloseDebugInfo}
             />
-            <div className="absolute z-[60] top-2 left-2 right-2 max-h-[80vh] bg-[var(--color-bg-base)]/95 border border-amber-600/50 rounded-lg shadow-xl select-text flex flex-col">
+            <div className="absolute z-[60] top-2 left-2 right-2 max-h-[80vh] bg-[var(--color-bg-base)]/95 border border-[var(--color-warning)]/50 rounded-lg shadow-xl select-text flex flex-col">
               <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--color-border)]/80">
                 <span className="text-xs font-bold text-[var(--color-warning)] uppercase tracking-wider">Terminal Debug Info</span>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={handleCopyDebugInfo}
-                    className="text-[var(--color-text-secondary)] hover:text-white text-xs px-2 py-1 rounded border border-[var(--color-border)] hover:bg-[var(--color-bg-surface)] transition-colors"
+                    className="text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] text-xs px-2 py-1 rounded border border-[var(--color-border)] hover:bg-[var(--color-bg-surface)] transition-colors"
                   >
                     {debugInfoCopied ? 'Copied' : 'Copy'}
                   </button>
                   <button
                     onClick={handleCloseDebugInfo}
-                    className="text-[var(--color-text-secondary)] hover:text-white text-xs px-1.5 py-1 rounded hover:bg-[var(--color-bg-elevated)] transition-colors"
+                    className="text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] text-xs px-1.5 py-1 rounded hover:bg-[var(--color-bg-elevated)] transition-colors"
                   >
                     Close
                   </button>
