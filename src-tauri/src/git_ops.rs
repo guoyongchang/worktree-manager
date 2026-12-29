@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::get_effective_ipc_timeout_seconds;
 use crate::utils::{
-    canonical_repo_key, git_cancel_generation, git_command, is_git_cancelled_since,
+    canonical_repo_key, git_cancel_generation, git_command, git_command_in, is_git_cancelled_since,
     mask_url_credentials, request_git_cancel, run_command_with_timeout_opts,
     run_command_with_timeout_quiet, run_git_logged, truncate_log_text, validate_git_ref_name,
     validate_relative_normal_path, GIT_CANCELLED, GIT_CANCEL_POLL,
@@ -276,17 +276,54 @@ fn graph_ahead_behind_cached(
     Ok(result)
 }
 
+static GIT2_INIT: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn ensure_git2_initialized() {
+    GIT2_INIT.call_once(|| {
+        // SAFETY: `set_verify_owner_validation` initializes libgit2 if needed and sets the
+        // process-global owner-validation option once. libgit2 is strictly an in-process
+        // parser and never executes hooks or external commands; git CLI calls still enforce git rules.
+        if let Err(e) = unsafe { git2::opts::set_verify_owner_validation(false) } {
+            log::warn!("[git2] Failed to disable libgit2 owner validation: {}", e);
+        }
+    });
+}
+
+pub(crate) fn open_repo(path: &Path) -> Result<Repository, git2::Error> {
+    ensure_git2_initialized();
+    Repository::open(path)
+}
+
+fn log_open_repo_fallback(path: &Path, err: &git2::Error) {
+    log::warn!(
+        "[git2] open_repo failed at '{}' (code={:?}, class={:?}): {}; falling back to git CLI",
+        path.display(),
+        err.code(),
+        err.class(),
+        err.message()
+    );
+}
+
+fn is_named_branch(branch: &str) -> bool {
+    branch != "HEAD" && branch != "unknown" && validate_git_ref_name(branch).is_ok()
+}
+
 /// Lightweight branch + dirty count reader for deploy/exit checks (skips commit-graph walks).
 pub(crate) fn get_branch_and_dirty_count(path: &Path) -> (String, usize) {
-    let repo = match Repository::open(path) {
+    let repo = match open_repo(path) {
         Ok(r) => r,
-        Err(_) => return ("unknown".to_string(), 0),
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                return (
+                    resolve_current_branch(path, None),
+                    count_uncommitted_via_git(path, true).unwrap_or(0),
+                );
+            }
+            return ("unknown".to_string(), 0);
+        }
     };
-    let branch = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().map(|s| s.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
+    let branch = resolve_current_branch(path, Some(&repo));
     let dirty = count_uncommitted_changes(path, &repo, true);
     (branch, dirty)
 }
@@ -298,7 +335,7 @@ pub(crate) fn is_path_tracked_in_index(repo_path: &Path, rel_folder: &str) -> bo
     if normalized.is_empty() {
         return false;
     }
-    let Ok(repo) = Repository::open(repo_path) else {
+    let Ok(repo) = open_repo(repo_path) else {
         return true;
     };
     let Ok(index) = repo.index() else {
@@ -314,7 +351,7 @@ pub(crate) fn is_path_tracked_in_index(repo_path: &Path, rel_folder: &str) -> bo
 /// Return `false` only when we can confirm HEAD has zero commits ahead of `origin/<branch>`.
 /// Conservatively returns `true` when the remote branch is missing or the repo cannot be inspected.
 pub(crate) fn is_branch_ahead_of_remote(path: &Path) -> bool {
-    let Ok(repo) = Repository::open(path) else {
+    let Ok(repo) = open_repo(path) else {
         return true;
     };
     let Ok(head) = repo.head() else {
@@ -396,16 +433,22 @@ pub(crate) fn read_head_branch_fast(repo_path: &Path) -> String {
     let head_path = if dot_git.is_dir() {
         dot_git.join("HEAD")
     } else if dot_git.is_file() {
-        let Ok(content) = std::fs::read_to_string(&dot_git) else {
+        let Ok(bytes) = std::fs::read(&dot_git) else {
             return "unknown".to_string();
         };
-        let Some(raw_gitdir) = content
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("gitdir:"))
-        else {
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let content = String::from_utf8_lossy(stripped);
+        let Some(raw_gitdir) = content.lines().find_map(|line| {
+            line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .strip_prefix("gitdir:")
+        }) else {
             return "unknown".to_string();
         };
-        let gitdir = PathBuf::from(raw_gitdir.trim());
+        let gitdir_str = raw_gitdir.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if gitdir_str.is_empty() {
+            return "unknown".to_string();
+        }
+        let gitdir = PathBuf::from(gitdir_str);
         let resolved = if gitdir.is_absolute() {
             gitdir
         } else {
@@ -415,16 +458,220 @@ pub(crate) fn read_head_branch_fast(repo_path: &Path) -> String {
     } else {
         return "unknown".to_string();
     };
-    let Ok(head) = std::fs::read_to_string(head_path) else {
+    let Ok(head_bytes) = std::fs::read(&head_path) else {
         return "unknown".to_string();
     };
-    let trimmed = head.trim();
-    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        branch.to_string()
-    } else if trimmed.is_empty() {
-        "unknown".to_string()
-    } else {
+    let head_stripped = head_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&head_bytes);
+    let head_text = String::from_utf8_lossy(head_stripped);
+    let trimmed = head_text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let target = rest.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if target.is_empty() {
+            return "unknown".to_string();
+        }
+        if let Some(branch) = target.strip_prefix("refs/heads/") {
+            let branch = branch.trim();
+            return if branch.is_empty() {
+                "unknown".to_string()
+            } else {
+                branch.to_string()
+            };
+        }
+        return "HEAD".to_string();
+    }
+    if (40..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         "HEAD".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+pub(crate) fn resolve_current_branch(path: &Path, repo: Option<&Repository>) -> String {
+    if let Some(repo) = repo {
+        if let Ok(head) = repo.head() {
+            if head.is_branch() {
+                let branch = head
+                    .name()
+                    .and_then(|n| n.strip_prefix("refs/heads/"))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        head.name_bytes()
+                            .strip_prefix(b"refs/heads/")
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                    })
+                    .or_else(|| head.shorthand().map(str::to_string));
+                if let Some(branch) = branch.filter(|b| !b.is_empty()) {
+                    return branch;
+                }
+            } else {
+                return "HEAD".to_string();
+            }
+        } else if let Ok(head_ref) = repo.find_reference("HEAD") {
+            let sym_branch = head_ref
+                .symbolic_target()
+                .and_then(|t| t.strip_prefix("refs/heads/"))
+                .map(str::to_string)
+                .or_else(|| {
+                    head_ref
+                        .symbolic_target_bytes()
+                        .and_then(|b| b.strip_prefix(b"refs/heads/"))
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                });
+            if let Some(branch) = sym_branch.filter(|b| !b.is_empty()) {
+                return branch;
+            }
+            if head_ref.target().is_some() {
+                return "HEAD".to_string();
+            }
+        }
+    }
+
+    let fast = read_head_branch_fast(path);
+    if fast != "unknown" {
+        return fast;
+    }
+
+    if path.join(".git").exists() {
+        let mut sym_cmd = git_command();
+        sym_cmd
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(path)
+            .args(["symbolic-ref", "--quiet", "HEAD"]);
+        if let Ok(output) = run_command_with_timeout_quiet(
+            &mut sym_cmd,
+            "resolve branch symbolic-ref",
+            Duration::from_secs(5),
+        ) {
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                if let Some(branch) = raw.trim().strip_prefix("refs/heads/") {
+                    if !branch.is_empty() {
+                        return branch.to_string();
+                    }
+                }
+            }
+        }
+
+        let mut rev_cmd = git_command();
+        rev_cmd
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(path)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        if let Ok(output) = run_command_with_timeout_quiet(
+            &mut rev_cmd,
+            "resolve detached HEAD",
+            Duration::from_secs(5),
+        ) {
+            if output.status.success() {
+                return "HEAD".to_string();
+            }
+        }
+    }
+
+    "unknown".to_string()
+}
+
+fn git_ref_oid(path: &Path, rev: &str) -> Option<String> {
+    let mut cmd = git_command();
+    cmd.arg("--no-optional-locks").arg("-C").arg(path).args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{rev}^{{commit}}"),
+    ]);
+    let output =
+        run_command_with_timeout_quiet(&mut cmd, "git rev-parse oid", Duration::from_secs(5))
+            .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if oid.is_empty() {
+        None
+    } else {
+        Some(oid)
+    }
+}
+
+fn git_rev_list_ahead_behind(
+    path: &Path,
+    local_rev: &str,
+    upstream_rev: &str,
+) -> Option<(usize, usize)> {
+    if local_rev == upstream_rev {
+        return Some((0, 0));
+    }
+    let mut cmd = git_command();
+    cmd.arg("--no-optional-locks").arg("-C").arg(path).args([
+        "rev-list",
+        "--left-right",
+        "--count",
+        &format!("{local_rev}...{upstream_rev}"),
+        "--",
+    ]);
+    let output = run_command_with_timeout_quiet(
+        &mut cmd,
+        "git rev-list ahead/behind",
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut parts = text.split_whitespace();
+    let ahead = parts.next()?.parse::<usize>().ok()?;
+    let behind = parts.next()?.parse::<usize>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((ahead, behind))
+}
+
+fn git_remote_origin_url_quiet(path: &Path) -> Option<String> {
+    let mut cmd = git_command();
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(path)
+        .args(["remote", "get-url", "origin"]);
+    if let Ok(output) =
+        run_command_with_timeout_quiet(&mut cmd, "git remote get-url", Duration::from_secs(5))
+    {
+        if output.status.success() {
+            let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !url.is_empty() {
+                return Some(url);
+            }
+        }
+    }
+
+    let mut fallback = git_command();
+    fallback
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(path)
+        .args(["config", "--get", "remote.origin.url"]);
+    let output = run_command_with_timeout_quiet(
+        &mut fallback,
+        "git config remote.origin.url",
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
     }
 }
 
@@ -797,15 +1044,77 @@ fn count_uncommitted_changes(path: &Path, repo: &Repository, include_untracked: 
     repo.statuses(Some(&mut opts)).map(|s| s.len()).unwrap_or(0)
 }
 
+fn get_worktree_info_via_cli(
+    path: &Path,
+    base_branch: &str,
+    test_branch: &str,
+    include_untracked: bool,
+) -> WorktreeInfo {
+    let mut info = WorktreeInfo {
+        current_branch: resolve_current_branch(path, None),
+        remote_url: git_remote_origin_url_quiet(path).unwrap_or_default(),
+        uncommitted_count: count_uncommitted_via_git(path, include_untracked).unwrap_or(0),
+        ..WorktreeInfo::default()
+    };
+
+    if let Some(head_oid) = git_ref_oid(path, "HEAD") {
+        if validate_git_ref_name(test_branch).is_ok() {
+            let test_ref = format!("refs/remotes/origin/{}", test_branch);
+            if let Some(test_oid) = git_ref_oid(path, &test_ref) {
+                if let Some((ahead, _)) = git_rev_list_ahead_behind(path, &head_oid, &test_oid) {
+                    info.ahead_of_test = ahead;
+                    info.is_merged_to_test = head_oid != test_oid && ahead == 0;
+                }
+            }
+        }
+
+        if validate_git_ref_name(base_branch).is_ok() {
+            let base_ref = format!("refs/remotes/origin/{}", base_branch);
+            if let Some(base_oid) = git_ref_oid(path, &base_ref) {
+                if let Some((ahead, behind)) = git_rev_list_ahead_behind(path, &head_oid, &base_oid)
+                {
+                    info.ahead_of_base = ahead;
+                    info.behind_base = behind;
+                    info.is_merged_to_base = head_oid != base_oid && ahead == 0;
+                }
+            }
+        }
+
+        if is_named_branch(&info.current_branch) {
+            let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
+            if let Some(remote_oid) = git_ref_oid(path, &remote_branch) {
+                if let Some((ahead, _)) = git_rev_list_ahead_behind(path, &head_oid, &remote_oid) {
+                    info.unpushed_commits = ahead;
+                }
+            } else {
+                info.unpushed_commits = info.ahead_of_base;
+            }
+        }
+    }
+
+    info
+}
+
 fn get_worktree_info_for_branches_with(
     path: &Path,
     base_branch: &str,
     test_branch: &str,
     include_untracked: bool,
 ) -> WorktreeInfo {
-    let repo = match Repository::open(path) {
+    let repo = match open_repo(path) {
         Ok(r) => r,
-        Err(_) => return WorktreeInfo::default(),
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                return get_worktree_info_via_cli(
+                    path,
+                    base_branch,
+                    test_branch,
+                    include_untracked,
+                );
+            }
+            return WorktreeInfo::default();
+        }
     };
 
     let mut info = WorktreeInfo::default();
@@ -813,9 +1122,7 @@ fn get_worktree_info_for_branches_with(
     let head_oid = head.as_ref().and_then(ref_commit_oid);
 
     // Get current branch
-    if let Some(name) = head.as_ref().and_then(|h| h.shorthand()) {
-        info.current_branch = name.to_string();
-    }
+    info.current_branch = resolve_current_branch(path, Some(&repo));
 
     // Get remote URL
     if let Ok(remote) = repo.find_remote("origin") {
@@ -858,7 +1165,7 @@ fn get_worktree_info_for_branches_with(
             }
         }
 
-        if validate_git_ref_name(&info.current_branch).is_ok() {
+        if is_named_branch(&info.current_branch) {
             let remote_branch = format!("refs/remotes/origin/{}", info.current_branch);
             if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
                 if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
@@ -886,6 +1193,65 @@ fn get_test_branch_for_path(_path: &Path) -> &str {
     "test"
 }
 
+fn get_branch_status_via_cli(path: &Path, project_name: &str, base_branch: &str) -> BranchStatus {
+    let uncommitted_count = count_uncommitted_via_git(path, true).unwrap_or(0);
+    let mut status = BranchStatus {
+        project_name: project_name.to_string(),
+        branch_name: resolve_current_branch(path, None),
+        has_uncommitted: uncommitted_count > 0,
+        uncommitted_count,
+        is_pushed: false,
+        unpushed_commits: 0,
+        has_merge_request: false,
+        remote_url: git_remote_origin_url_quiet(path).unwrap_or_default(),
+    };
+
+    let head_oid = git_ref_oid(path, "HEAD");
+
+    if is_named_branch(&status.branch_name) {
+        if let Some(ref head_oid) = head_oid {
+            let remote_branch = format!("refs/remotes/origin/{}", status.branch_name);
+            if let Some(remote_oid) = git_ref_oid(path, &remote_branch) {
+                if let Some((ahead, _)) = git_rev_list_ahead_behind(path, head_oid, &remote_oid) {
+                    status.unpushed_commits = ahead;
+                    status.is_pushed = ahead == 0;
+                }
+            } else if validate_git_ref_name(base_branch).is_ok() {
+                status.is_pushed = false;
+                let base_ref = format!("refs/remotes/origin/{}", base_branch);
+                if let Some(base_oid) = git_ref_oid(path, &base_ref) {
+                    if let Some((ahead, _)) = git_rev_list_ahead_behind(path, head_oid, &base_oid) {
+                        status.unpushed_commits = ahead;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref head_oid) = head_oid {
+        let mut mr_cmd = git_command();
+        mr_cmd.arg("--no-optional-locks").arg("-C").arg(path).args([
+            "for-each-ref",
+            "--points-at",
+            head_oid,
+            "--count=1",
+            "--format=%(refname)",
+            "refs/merge-requests",
+            "refs/pull",
+        ]);
+        if let Ok(output) =
+            run_command_with_timeout_quiet(&mut mr_cmd, "git check mr refs", Duration::from_secs(5))
+        {
+            if output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            {
+                status.has_merge_request = true;
+            }
+        }
+    }
+
+    status
+}
+
 pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> BranchStatus {
     let mut status = BranchStatus {
         project_name: project_name.to_string(),
@@ -898,17 +1264,19 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
         remote_url: String::new(),
     };
 
-    let repo = match Repository::open(path) {
+    let repo = match open_repo(path) {
         Ok(r) => r,
-        Err(_) => return status,
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                return get_branch_status_via_cli(path, project_name, base_branch);
+            }
+            return status;
+        }
     };
 
     // Get current branch name
-    if let Ok(head) = repo.head() {
-        if let Some(name) = head.shorthand() {
-            status.branch_name = name.to_string();
-        }
-    }
+    status.branch_name = resolve_current_branch(path, Some(&repo));
 
     // Get uncommitted changes
     status.uncommitted_count = count_uncommitted_changes(path, &repo, true);
@@ -922,12 +1290,12 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
     }
 
     // Check if branch is pushed to remote (compare with origin/branch)
-    if validate_git_ref_name(&status.branch_name).is_ok() {
+    if is_named_branch(&status.branch_name) {
         let remote_branch = format!("refs/remotes/origin/{}", status.branch_name);
         if let Ok(head) = repo.head() {
-            if let Some(head_oid) = head.target() {
+            if let Some(head_oid) = ref_commit_oid(&head) {
                 if let Ok(remote_ref) = repo.find_reference(&remote_branch) {
-                    if let Some(remote_oid) = remote_ref.target() {
+                    if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
                         // Branch exists on remote, check how many commits ahead
                         if let Ok((ahead, _)) =
                             graph_ahead_behind_cached(&repo, head_oid, remote_oid)
@@ -942,7 +1310,7 @@ pub fn get_branch_status(path: &Path, project_name: &str, base_branch: &str) -> 
                     // Count commits from merge-base with origin/uat or origin/master
                     let base_ref = format!("refs/remotes/origin/{}", base_branch);
                     if let Ok(base_ref) = repo.find_reference(&base_ref) {
-                        if let Some(base_oid) = base_ref.target() {
+                        if let Some(base_oid) = ref_commit_oid(&base_ref) {
                             if let Ok((ahead, _)) =
                                 graph_ahead_behind_cached(&repo, head_oid, base_oid)
                             {
@@ -1268,7 +1636,7 @@ pub fn pull_current_branch(path: &Path) -> Result<String, String> {
 }
 
 fn has_merge_in_progress(path: &Path) -> bool {
-    if let Ok(repo) = Repository::open(path) {
+    if let Ok(repo) = open_repo(path) {
         return matches!(repo.state(), git2::RepositoryState::Merge)
             || repo.path().join("MERGE_HEAD").exists();
     }
@@ -1592,19 +1960,31 @@ fn parse_worktree_list_porcelain(output: &str) -> Vec<(std::path::PathBuf, Optio
     worktrees
 }
 
-/// Read the current branch via git2; detached HEAD is an error because there is nothing to merge.
+/// Read the current branch via git2 (with CLI fallback); detached HEAD is an error because there is nothing to merge.
 pub(crate) fn current_branch_for_merge(path: &Path) -> Result<String, String> {
-    let repo =
-        Repository::open(path).map_err(|e| format!("无法打开仓库 ({}): {}", path.display(), e))?;
-    let head = repo
-        .head()
-        .map_err(|e| format!("无法读取 HEAD ({}): {}", path.display(), e))?;
-    if !head.is_branch() {
-        return Err("无法获取当前分支名 (HEAD 可能处于 detached 状态)".to_string());
+    const DETACHED_ERR: &str = "无法获取当前分支名 (HEAD 可能处于 detached 状态)";
+    match open_repo(path) {
+        Ok(repo) => {
+            let branch = resolve_current_branch(path, Some(&repo));
+            if branch == "HEAD" || branch == "unknown" {
+                return Err(DETACHED_ERR.to_string());
+            }
+            Ok(branch)
+        }
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                let branch = resolve_current_branch(path, None);
+                if branch == "HEAD" {
+                    return Err(DETACHED_ERR.to_string());
+                }
+                if branch != "unknown" {
+                    return Ok(branch);
+                }
+            }
+            Err(format!("无法打开仓库 ({}): {}", path.display(), e))
+        }
     }
-    head.shorthand()
-        .map(|name| name.to_string())
-        .ok_or_else(|| "无法获取当前分支名 (HEAD 可能处于 detached 状态)".to_string())
 }
 const PROTECTED_MERGE_SOURCE_BRANCHES: &[&str] = &["main", "master", "uat", "test"];
 
@@ -1929,7 +2309,7 @@ fn sync_local_target_branch(path: &Path, target: &str, label: &str) -> Vec<Strin
         .collect();
 
     if holders.is_empty() {
-        let (exists, is_ancestor, already_synced) = match Repository::open(path) {
+        let (exists, is_ancestor, already_synced) = match open_repo(path) {
             Ok(repo) => match repo.find_reference(&target_ref) {
                 Ok(local_ref) => match repo.find_reference(&remote_ref) {
                     Ok(rem_ref) => match (ref_commit_oid(&local_ref), ref_commit_oid(&rem_ref)) {
@@ -2229,6 +2609,62 @@ pub fn merge_to_base_branch(path: &Path, base_branch: &str) -> Result<String, St
     merge_current_branch_into_remote_target(path, base_branch, "merge-base")
 }
 
+fn get_branch_diff_stats_via_cli(
+    path: &Path,
+    base_branch: &str,
+    test_branch: Option<&str>,
+) -> BranchDiffStats {
+    let mut stats = BranchDiffStats {
+        ahead: 0,
+        behind: 0,
+        changed_files: 0,
+        unpushed_commits: 0,
+        ahead_of_test: 0,
+    };
+
+    if let Some(head_oid) = git_ref_oid(path, "HEAD") {
+        let base_ref = format!("refs/remotes/origin/{}", base_branch);
+        if let Some(base_oid) = git_ref_oid(path, &base_ref) {
+            if let Some((ahead, behind)) = git_rev_list_ahead_behind(path, &head_oid, &base_oid) {
+                stats.ahead = ahead;
+                stats.behind = behind;
+            }
+        }
+
+        let current_branch = resolve_current_branch(path, None);
+        if is_named_branch(&current_branch) {
+            let remote_ref_name = format!("refs/remotes/origin/{}", current_branch);
+            if let Some(remote_oid) = git_ref_oid(path, &remote_ref_name) {
+                if let Some((ahead, _)) = git_rev_list_ahead_behind(path, &head_oid, &remote_oid) {
+                    stats.unpushed_commits = ahead;
+                }
+            } else {
+                stats.unpushed_commits = stats.ahead;
+            }
+        }
+
+        if let Some(test) = test_branch {
+            let test_ref_name = format!("refs/remotes/origin/{}", test);
+            if let Some(test_oid) = git_ref_oid(path, &test_ref_name) {
+                if let Some((ahead, _)) = git_rev_list_ahead_behind(path, &head_oid, &test_oid) {
+                    stats.ahead_of_test = ahead;
+                    log::info!("[diff-stats] ahead_of_test={} (vs {})", ahead, test);
+                }
+            } else {
+                log::warn!(
+                    "[diff-stats] Cannot find test branch ref '{}' via CLI",
+                    test_ref_name
+                );
+            }
+        } else {
+            log::info!("[diff-stats] No test_branch provided, skipping ahead_of_test");
+        }
+    }
+
+    stats.changed_files = count_uncommitted_via_git(path, true).unwrap_or(0);
+    stats
+}
+
 /// Get branch diff statistics
 pub fn get_branch_diff_stats(
     path: &Path,
@@ -2254,16 +2690,20 @@ pub fn get_branch_diff_stats(
             ahead_of_test: 0,
         };
     }
-    let repo = match Repository::open(path) {
+    let repo = match open_repo(path) {
         Ok(r) => r,
-        Err(_) => {
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                return get_branch_diff_stats_via_cli(path, base_branch, test_branch);
+            }
             return BranchDiffStats {
                 ahead: 0,
                 behind: 0,
                 changed_files: 0,
                 unpushed_commits: 0,
                 ahead_of_test: 0,
-            }
+            };
         }
     };
 
@@ -2275,26 +2715,26 @@ pub fn get_branch_diff_stats(
         ahead_of_test: 0,
     };
 
+    let head = repo.head().ok();
+    let head_oid = head.as_ref().and_then(ref_commit_oid);
+
     // Get ahead/behind count relative to base branch
-    if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
-        if let Ok(head) = repo.head() {
-            if let (Ok(base_oid), Ok(head_oid)) =
-                (base_ref.target().ok_or(()), head.target().ok_or(()))
-            {
+    if let Some(head_oid) = head_oid {
+        if let Ok(base_ref) = repo.find_reference(&format!("refs/remotes/origin/{}", base_branch)) {
+            if let Some(base_oid) = ref_commit_oid(&base_ref) {
                 if let Ok((ahead, behind)) = graph_ahead_behind_cached(&repo, head_oid, base_oid) {
                     stats.ahead = ahead;
                     stats.behind = behind;
                 }
             }
         }
-    }
 
-    // Get unpushed commits (HEAD vs origin/<current_branch>)
-    if let Ok(head) = repo.head() {
-        if let Some(current_branch) = head.shorthand() {
+        // Get unpushed commits (HEAD vs origin/<current_branch>)
+        let current_branch = resolve_current_branch(path, Some(&repo));
+        if is_named_branch(&current_branch) {
             let remote_ref_name = format!("refs/remotes/origin/{}", current_branch);
             if let Ok(remote_ref) = repo.find_reference(&remote_ref_name) {
-                if let (Some(head_oid), Some(remote_oid)) = (head.target(), remote_ref.target()) {
+                if let Some(remote_oid) = ref_commit_oid(&remote_ref) {
                     if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, remote_oid) {
                         stats.unpushed_commits = ahead;
                     }
@@ -2304,15 +2744,13 @@ pub fn get_branch_diff_stats(
                 stats.unpushed_commits = stats.ahead;
             }
         }
-    }
 
-    // Get ahead count relative to test branch
-    if let Some(test) = test_branch {
-        let test_ref_name = format!("refs/remotes/origin/{}", test);
-        match repo.find_reference(&test_ref_name) {
-            Ok(test_ref) => {
-                if let Ok(head) = repo.head() {
-                    if let (Some(head_oid), Some(test_oid)) = (head.target(), test_ref.target()) {
+        // Get ahead count relative to test branch
+        if let Some(test) = test_branch {
+            let test_ref_name = format!("refs/remotes/origin/{}", test);
+            match repo.find_reference(&test_ref_name) {
+                Ok(test_ref) => {
+                    if let Some(test_oid) = ref_commit_oid(&test_ref) {
                         if let Ok((ahead, _)) = graph_ahead_behind_cached(&repo, head_oid, test_oid)
                         {
                             stats.ahead_of_test = ahead;
@@ -2320,17 +2758,17 @@ pub fn get_branch_diff_stats(
                         }
                     }
                 }
+                Err(e) => {
+                    log::warn!(
+                        "[diff-stats] Cannot find test branch ref '{}': {}",
+                        test_ref_name,
+                        e
+                    );
+                }
             }
-            Err(e) => {
-                log::warn!(
-                    "[diff-stats] Cannot find test branch ref '{}': {}",
-                    test_ref_name,
-                    e
-                );
-            }
+        } else {
+            log::info!("[diff-stats] No test_branch provided, skipping ahead_of_test");
         }
-    } else {
-        log::info!("[diff-stats] No test_branch provided, skipping ahead_of_test");
     }
 
     // Get changed files count (uses fast git CLI with libgit2 fallback)
@@ -2348,9 +2786,7 @@ pub enum GitPlatform {
 }
 
 fn get_remote_origin_url(path: &Path) -> Result<String, String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
+    let output = git_command_in(path)
         .arg("remote")
         .arg("get-url")
         .arg("origin")
@@ -2382,9 +2818,7 @@ fn remote_url_to_web_url(remote_url: &str) -> Option<String> {
 }
 
 fn get_current_branch_inner(path: &Path) -> Result<String, String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
+    let output = git_command_in(path)
         .arg("rev-parse")
         .arg("--abbrev-ref")
         .arg("HEAD")
@@ -2397,9 +2831,7 @@ fn get_current_branch_inner(path: &Path) -> Result<String, String> {
 }
 
 pub fn detect_git_platform(path: &Path) -> Result<GitPlatform, String> {
-    let remote_output = git_command()
-        .arg("-C")
-        .arg(path)
+    let remote_output = git_command_in(path)
         .arg("remote")
         .arg("-v")
         .output()
@@ -2653,7 +3085,7 @@ fn canonicalize_fetch_key(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn resolve_git_common_dir(path: &Path) -> PathBuf {
-    if let Ok(repo) = Repository::open(path) {
+    if let Ok(repo) = open_repo(path) {
         return canonicalize_fetch_key(repo.commondir());
     }
     let output = crate::utils::run_git_command_with_timeout_secs(
@@ -2769,16 +3201,45 @@ pub fn check_remote_branch_exists(path: &Path, branch_name: &str) -> Result<bool
     );
     // Check locally if the remote-tracking branch exists via libgit2 (no subprocess / network).
     // Remote-tracking branches are updated by git fetch/pull/push operations.
-    let repo = Repository::open(path).map_err(|e| {
-        log::error!(
-            "[git] Branch check failed for origin/{}: {}",
-            branch_name,
-            e
-        );
-        format!("Git branch check failed: {}", e)
-    })?;
     let ref_name = format!("refs/remotes/origin/{}", branch_name);
-    let exists = repo.find_reference(&ref_name).is_ok();
+    let exists = match open_repo(path) {
+        Ok(repo) => repo.find_reference(&ref_name).is_ok(),
+        Err(e) => {
+            if path.join(".git").exists() {
+                log_open_repo_fallback(path, &e);
+                let mut check_cmd = git_command();
+                check_cmd
+                    .arg("--no-optional-locks")
+                    .arg("-C")
+                    .arg(path)
+                    .args(["rev-parse", "--git-dir"]);
+                let valid_repo = run_command_with_timeout_quiet(
+                    &mut check_cmd,
+                    "check git dir",
+                    Duration::from_secs(5),
+                )
+                .map(|out| out.status.success())
+                .unwrap_or(false);
+                if valid_repo {
+                    git_ref_oid(path, &ref_name).is_some()
+                } else {
+                    log::error!(
+                        "[git] Branch check failed for origin/{}: {}",
+                        branch_name,
+                        e
+                    );
+                    return Err(format!("Git branch check failed: {}", e));
+                }
+            } else {
+                log::error!(
+                    "[git] Branch check failed for origin/{}: {}",
+                    branch_name,
+                    e
+                );
+                return Err(format!("Git branch check failed: {}", e));
+            }
+        }
+    };
     log::debug!(
         "[git] Remote branch origin/{} exists: {}",
         branch_name,
@@ -2829,33 +3290,25 @@ pub fn get_git_diff(path: &Path) -> Result<String, String> {
     log::info!("[git] Getting diff for: {}", path.display());
 
     // Get staged diff
-    let staged = git_command()
-        .arg("-C")
-        .arg(path)
+    let staged = git_command_in(path)
         .args(["diff", "--cached", "--stat"])
         .output()
         .map_err(|e| format!("Failed to get staged diff: {}", e))?;
 
     // Get unstaged diff (tracked files)
-    let unstaged = git_command()
-        .arg("-C")
-        .arg(path)
+    let unstaged = git_command_in(path)
         .args(["diff", "--stat"])
         .output()
         .map_err(|e| format!("Failed to get unstaged diff: {}", e))?;
 
     // Get untracked files
-    let untracked = git_command()
-        .arg("-C")
-        .arg(path)
+    let untracked = git_command_in(path)
         .args(["ls-files", "--others", "--exclude-standard"])
         .output()
         .map_err(|e| format!("Failed to get untracked files: {}", e))?;
 
     // Also get a compact diff of actual content changes (limited size for AI)
-    let content_diff = git_command()
-        .arg("-C")
-        .arg(path)
+    let content_diff = git_command_in(path)
         .args(["diff", "HEAD", "--no-color", "-U2"])
         .output()
         .map_err(|e| format!("Failed to get content diff: {}", e))?;
@@ -2984,9 +3437,7 @@ pub fn commit_all(
 
 /// Get local git user.name and user.email config
 pub fn get_git_user_config(path: &Path) -> Result<(Option<String>, Option<String>), String> {
-    let name_output = git_command()
-        .arg("-C")
-        .arg(path)
+    let name_output = git_command_in(path)
         .args(["config", "--local", "user.name"])
         .output()
         .map_err(|e| format!("Failed to get user.name: {}", e))?;
@@ -3000,9 +3451,7 @@ pub fn get_git_user_config(path: &Path) -> Result<(Option<String>, Option<String
         None
     };
 
-    let email_output = git_command()
-        .arg("-C")
-        .arg(path)
+    let email_output = git_command_in(path)
         .args(["config", "--local", "user.email"])
         .output()
         .map_err(|e| format!("Failed to get user.email: {}", e))?;
@@ -3026,9 +3475,7 @@ pub fn set_git_user_config(
     email: Option<&str>,
 ) -> Result<(), String> {
     if let Some(name) = name {
-        let output = git_command()
-            .arg("-C")
-            .arg(path)
+        let output = git_command_in(path)
             .args(["config", "user.name", name])
             .output()
             .map_err(|e| format!("Failed to set user.name: {}", e))?;
@@ -3040,9 +3487,7 @@ pub fn set_git_user_config(
         }
     }
     if let Some(email) = email {
-        let output = git_command()
-            .arg("-C")
-            .arg(path)
+        let output = git_command_in(path)
             .args(["config", "user.email", email])
             .output()
             .map_err(|e| format!("Failed to set user.email: {}", e))?;
@@ -3067,9 +3512,7 @@ pub struct ChangedFile {
 
 /// Get list of changed files in a git repo using `git status --porcelain=v1`.
 pub fn get_changed_files(path: &Path) -> Result<Vec<ChangedFile>, String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
+    let output = git_command_in(path)
         .args(["status", "--porcelain=v1"])
         .output()
         .map_err(|e| format!("Failed to get git status: {}", e))?;
@@ -3156,9 +3599,7 @@ pub fn get_file_diff(path: &Path, file_path: &str) -> Result<FileDiff, String> {
     }
 
     // Try to get old content from HEAD
-    let old_output = git_command()
-        .arg("-C")
-        .arg(path)
+    let old_output = git_command_in(path)
         .args(["show", &format!("HEAD:{}", file_path), "--"])
         .output();
 
@@ -5118,5 +5559,304 @@ mod tests {
                 "expected get_file_diff({bad_file:?}) to fail"
             );
         }
+    }
+
+    fn setup_aliased_chinese_worktree(branch_name: &str) -> (TempDir, PathBuf) {
+        let workspace = tempfile::tempdir().expect("create temp workspace");
+        let main_proj = workspace.path().join("projects").join("pms-parent");
+        std::fs::create_dir_all(&main_proj).expect("create main project dir");
+
+        run_git(&main_proj, &["init"]);
+        run_git(&main_proj, &["checkout", "-b", "uat"]);
+        run_git(&main_proj, &["config", "user.email", "test@example.com"]);
+        run_git(&main_proj, &["config", "user.name", "Test User"]);
+
+        std::fs::write(main_proj.join("README.md"), "base\n").expect("write README");
+        run_git(&main_proj, &["add", "README.md"]);
+        run_git(&main_proj, &["commit", "-m", "initial uat commit"]);
+        run_git(&main_proj, &["branch", "test"]);
+
+        let origin_path = main_proj.join(".git").join("origin.git");
+        let output = Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&origin_path)
+            .output()
+            .expect("init bare origin");
+        assert!(output.status.success(), "bare init failed");
+        run_git(
+            &main_proj,
+            &["remote", "add", "origin", origin_path.to_str().unwrap()],
+        );
+        run_git(&main_proj, &["push", "origin", "uat"]);
+        run_git(&main_proj, &["push", "origin", "test"]);
+        run_git(&main_proj, &["fetch", "origin"]);
+
+        let wt_proj = workspace
+            .path()
+            .join("worktrees")
+            .join("mango-erupt-bomb")
+            .join("projects")
+            .join("pms-parent");
+        std::fs::create_dir_all(wt_proj.parent().unwrap()).expect("create aliased wt parent");
+        run_git(
+            &main_proj,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch_name,
+                wt_proj.to_str().expect("utf8 wt path"),
+                "uat",
+            ],
+        );
+
+        (workspace, wt_proj)
+    }
+
+    fn assert_worktree_info_eq(actual: &WorktreeInfo, expected: &WorktreeInfo) {
+        assert_eq!(actual.current_branch, expected.current_branch);
+        assert_eq!(actual.uncommitted_count, expected.uncommitted_count);
+        assert_eq!(actual.is_merged_to_test, expected.is_merged_to_test);
+        assert_eq!(actual.is_merged_to_base, expected.is_merged_to_base);
+        assert_eq!(actual.ahead_of_base, expected.ahead_of_base);
+        assert_eq!(actual.behind_base, expected.behind_base);
+        assert_eq!(actual.ahead_of_test, expected.ahead_of_test);
+        assert_eq!(actual.unpushed_commits, expected.unpushed_commits);
+        assert_eq!(actual.remote_url, expected.remote_url);
+    }
+
+    fn assert_branch_diff_stats_eq(actual: &BranchDiffStats, expected: &BranchDiffStats) {
+        assert_eq!(actual.ahead, expected.ahead);
+        assert_eq!(actual.behind, expected.behind);
+        assert_eq!(actual.changed_files, expected.changed_files);
+        assert_eq!(actual.unpushed_commits, expected.unpushed_commits);
+        assert_eq!(actual.ahead_of_test, expected.ahead_of_test);
+    }
+
+    fn assert_branch_status_eq(actual: &BranchStatus, expected: &BranchStatus) {
+        assert_eq!(actual.project_name, expected.project_name);
+        assert_eq!(actual.branch_name, expected.branch_name);
+        assert_eq!(actual.has_uncommitted, expected.has_uncommitted);
+        assert_eq!(actual.uncommitted_count, expected.uncommitted_count);
+        assert_eq!(actual.is_pushed, expected.is_pushed);
+        assert_eq!(actual.unpushed_commits, expected.unpushed_commits);
+        assert_eq!(actual.has_merge_request, expected.has_merge_request);
+        assert_eq!(actual.remote_url, expected.remote_url);
+    }
+
+    #[serial]
+    #[test]
+    fn linked_worktree_aliased_folder_chinese_branch_resolves_all_queries() {
+        let branch = "Web-13774PMS_平台品牌授权导出mq消息长度优化";
+        let (_workspace, wt_proj) = setup_aliased_chinese_worktree(branch);
+
+        commit_file(
+            &wt_proj,
+            "mq.txt",
+            "payload\n",
+            "feat: chinese branch commit",
+        );
+        std::fs::write(wt_proj.join("README.md"), "tracked edit\n").expect("modify tracked");
+        std::fs::write(wt_proj.join("scratch.txt"), "untracked\n").expect("write untracked");
+
+        let repo = open_repo(&wt_proj).expect("open_repo on linked aliased worktree");
+        assert_eq!(resolve_current_branch(&wt_proj, Some(&repo)), branch);
+        assert_eq!(read_head_branch_fast(&wt_proj), branch);
+
+        let list_info = get_worktree_info_for_list(&wt_proj, "uat", "test");
+        assert_eq!(list_info.current_branch, branch);
+        assert_eq!(list_info.ahead_of_base, 1);
+        assert_eq!(list_info.behind_base, 0);
+        assert_eq!(list_info.ahead_of_test, 1);
+        assert_eq!(list_info.unpushed_commits, 1);
+        assert_eq!(list_info.uncommitted_count, 1); // list skips untracked
+        assert!(!list_info.is_merged_to_base);
+        assert!(!list_info.is_merged_to_test);
+
+        let diff_stats = get_branch_diff_stats(&wt_proj, "uat", Some("test"));
+        assert_eq!(diff_stats.ahead, 1);
+        assert_eq!(diff_stats.behind, 0);
+        assert_eq!(diff_stats.changed_files, 2);
+        assert_eq!(diff_stats.unpushed_commits, 1);
+        assert_eq!(diff_stats.ahead_of_test, 1);
+
+        let status = get_branch_status(&wt_proj, "pms-parent", "uat");
+        assert_eq!(status.project_name, "pms-parent");
+        assert_eq!(status.branch_name, branch);
+        assert!(status.has_uncommitted);
+        assert_eq!(status.uncommitted_count, 2);
+        assert!(!status.is_pushed);
+        assert_eq!(status.unpushed_commits, 1);
+
+        let (dirty_branch, dirty_count) = get_branch_and_dirty_count(&wt_proj);
+        assert_eq!(dirty_branch, branch);
+        assert_eq!(dirty_count, 2);
+
+        let merge_branch = current_branch_for_merge(&wt_proj).expect("current_branch_for_merge");
+        assert_eq!(merge_branch, branch);
+    }
+
+    #[serial]
+    #[test]
+    fn cli_fallback_matches_libgit2_field_by_field_on_chinese_branch_and_detached_head() {
+        let branch = "Web-13774PMS_平台品牌授权导出mq消息长度优化";
+        let (workspace, wt_proj) = setup_aliased_chinese_worktree(branch);
+        let main_proj = workspace.path().join("projects").join("pms-parent");
+
+        // Push first commit on Chinese branch, add second unpushed commit.
+        commit_file(&wt_proj, "c1.txt", "c1\n", "first commit");
+        run_git(&wt_proj, &["push", "-u", "origin", branch]);
+        commit_file(&wt_proj, "c2.txt", "c2\n", "second unpushed commit");
+
+        // Advance `uat` upstream so branch is behind base too.
+        let origin_url = git_output(&main_proj, &["remote", "get-url", "origin"]);
+        let upstream = tempfile::tempdir().expect("create upstream clone");
+        clone_repo(Path::new(&origin_url), upstream.path());
+        run_git(upstream.path(), &["checkout", "uat"]);
+        run_git(
+            upstream.path(),
+            &["config", "user.email", "upstream@example.com"],
+        );
+        run_git(upstream.path(), &["config", "user.name", "Upstream User"]);
+        commit_file(upstream.path(), "uat-only.txt", "uat\n", "advance uat");
+        run_git(upstream.path(), &["push", "origin", "uat"]);
+        run_git(&wt_proj, &["fetch", "origin"]);
+
+        // Add MR ref pointing to HEAD and both tracked + untracked edits.
+        run_git(&wt_proj, &["update-ref", "refs/pull/42/head", "HEAD"]);
+        std::fs::write(wt_proj.join("README.md"), "tracked dirty\n").expect("modify tracked");
+        std::fs::write(wt_proj.join("extra.tmp"), "untracked dirty\n").expect("write untracked");
+
+        let repo = open_repo(&wt_proj).expect("open wt repo");
+        assert_eq!(
+            resolve_current_branch(&wt_proj, None),
+            resolve_current_branch(&wt_proj, Some(&repo))
+        );
+        assert_eq!(resolve_current_branch(&wt_proj, None), branch);
+
+        let info_full_libgit2 = get_worktree_info_for_branches(&wt_proj, "uat", "test");
+        let info_full_cli = get_worktree_info_via_cli(&wt_proj, "uat", "test", true);
+        assert_eq!(info_full_libgit2.current_branch, branch);
+        assert_eq!(info_full_libgit2.ahead_of_base, 2);
+        assert_eq!(info_full_libgit2.behind_base, 1);
+        assert_eq!(info_full_libgit2.ahead_of_test, 2);
+        assert_eq!(info_full_libgit2.unpushed_commits, 1);
+        assert_eq!(info_full_libgit2.uncommitted_count, 2);
+        assert_worktree_info_eq(&info_full_cli, &info_full_libgit2);
+
+        let info_list_libgit2 = get_worktree_info_for_list(&wt_proj, "uat", "test");
+        let info_list_cli = get_worktree_info_via_cli(&wt_proj, "uat", "test", false);
+        assert_eq!(info_list_libgit2.uncommitted_count, 1);
+        assert_worktree_info_eq(&info_list_cli, &info_list_libgit2);
+
+        let stats_libgit2 = get_branch_diff_stats(&wt_proj, "uat", Some("test"));
+        let stats_cli = get_branch_diff_stats_via_cli(&wt_proj, "uat", Some("test"));
+        assert_branch_diff_stats_eq(&stats_cli, &stats_libgit2);
+
+        let status_libgit2 = get_branch_status(&wt_proj, "pms-parent", "uat");
+        let status_cli = get_branch_status_via_cli(&wt_proj, "pms-parent", "uat");
+        assert!(status_libgit2.has_merge_request);
+        assert!(!status_libgit2.is_pushed);
+        assert_branch_status_eq(&status_cli, &status_libgit2);
+
+        // Detach HEAD (even with origin/HEAD present) and verify parity.
+        run_git(&wt_proj, &["remote", "set-head", "origin", "uat"]);
+        run_git(&wt_proj, &["checkout", "--detach", "HEAD"]);
+
+        let detached_repo = open_repo(&wt_proj).expect("open detached wt repo");
+        assert_eq!(
+            resolve_current_branch(&wt_proj, Some(&detached_repo)),
+            "HEAD"
+        );
+        assert_eq!(resolve_current_branch(&wt_proj, None), "HEAD");
+
+        let d_info_libgit2 = get_worktree_info_for_branches(&wt_proj, "uat", "test");
+        let d_info_cli = get_worktree_info_via_cli(&wt_proj, "uat", "test", true);
+        assert_eq!(d_info_libgit2.current_branch, "HEAD");
+        assert_eq!(d_info_libgit2.unpushed_commits, 0);
+        assert_worktree_info_eq(&d_info_cli, &d_info_libgit2);
+
+        let d_stats_libgit2 = get_branch_diff_stats(&wt_proj, "uat", Some("test"));
+        let d_stats_cli = get_branch_diff_stats_via_cli(&wt_proj, "uat", Some("test"));
+        assert_eq!(d_stats_libgit2.unpushed_commits, 0);
+        assert_branch_diff_stats_eq(&d_stats_cli, &d_stats_libgit2);
+
+        let d_status_libgit2 = get_branch_status(&wt_proj, "pms-parent", "uat");
+        let d_status_cli = get_branch_status_via_cli(&wt_proj, "pms-parent", "uat");
+        assert_eq!(d_status_libgit2.branch_name, "HEAD");
+        assert!(!d_status_libgit2.is_pushed);
+        assert_eq!(d_status_libgit2.unpushed_commits, 0);
+        assert_branch_status_eq(&d_status_cli, &d_status_libgit2);
+    }
+
+    #[serial]
+    #[test]
+    fn unborn_branch_and_utf8_bom_resolve_chinese_branch_not_unknown() {
+        let branch = "Web-13774PMS_平台品牌授权导出mq消息长度优化";
+
+        // 1. Unborn repo (0 commits)
+        let unborn_dir = tempfile::tempdir().expect("create unborn repo");
+        let unborn = unborn_dir.path();
+        run_git(unborn, &["init"]);
+        run_git(unborn, &["checkout", "-b", branch]);
+
+        let repo = open_repo(unborn).expect("open unborn repo");
+        assert_eq!(resolve_current_branch(unborn, Some(&repo)), branch);
+        assert_eq!(resolve_current_branch(unborn, None), branch);
+        assert_eq!(read_head_branch_fast(unborn), branch);
+        let unborn_info = get_worktree_info(unborn);
+        assert_eq!(unborn_info.current_branch, branch);
+
+        // 2. UTF-8 BOM in HEAD (direct .git dir)
+        let mut bom_head = vec![0xEF, 0xBB, 0xBF];
+        bom_head.extend_from_slice(format!("ref: refs/heads/{branch}\r\n").as_bytes());
+        std::fs::write(unborn.join(".git").join("HEAD"), &bom_head).expect("write BOM HEAD");
+        assert_eq!(read_head_branch_fast(unborn), branch);
+        assert_eq!(resolve_current_branch(unborn, None), branch);
+        assert_eq!(resolve_current_branch(unborn, Some(&repo)), branch);
+
+        // 3. UTF-8 BOM in `.git` file (relative gitdir) + BOM in linked worktree HEAD
+        let fake_root = tempfile::tempdir().expect("create fake worktree root");
+        let fake_gitdir = fake_root
+            .path()
+            .join("common")
+            .join("worktrees")
+            .join("wt1");
+        let fake_wt = fake_root.path().join("wt").join("pms-parent");
+        std::fs::create_dir_all(&fake_gitdir).expect("create fake gitdir");
+        std::fs::create_dir_all(&fake_wt).expect("create fake wt");
+        let mut bom_dot_git = vec![0xEF, 0xBB, 0xBF];
+        bom_dot_git.extend_from_slice(b"gitdir: ../../common/worktrees/wt1\r\n");
+        std::fs::write(fake_wt.join(".git"), &bom_dot_git).expect("write BOM .git");
+        std::fs::write(fake_gitdir.join("HEAD"), &bom_head).expect("write BOM wt HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), branch);
+
+        // 4. Edge cases in read_head_branch_fast
+        std::fs::write(fake_gitdir.join("HEAD"), b"ref: refs/tags/v1.0.0\n")
+            .expect("write tag ref HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), "HEAD");
+
+        std::fs::write(
+            fake_gitdir.join("HEAD"),
+            b"0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("write sha1 HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), "HEAD");
+
+        std::fs::write(
+            fake_gitdir.join("HEAD"),
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .expect("write sha256 HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), "HEAD");
+
+        std::fs::write(fake_gitdir.join("HEAD"), b"corrupt-head-content\n")
+            .expect("write corrupt HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), "unknown");
+
+        // Non-UTF8 bytes in HEAD branch name must not fail std::fs::read_to_string.
+        std::fs::write(fake_gitdir.join("HEAD"), b"ref: refs/heads/feat-\xff\n")
+            .expect("write non-utf8 HEAD");
+        assert_eq!(read_head_branch_fast(&fake_wt), "feat-\u{FFFD}");
     }
 }

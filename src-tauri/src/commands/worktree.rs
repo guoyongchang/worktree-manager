@@ -18,7 +18,7 @@ use crate::types::{
     WorktreeListItem,
 };
 use crate::utils::{
-    friendly_fs_error, git_command, mask_url_credentials, normalize_path,
+    friendly_fs_error, git_command_in, mask_url_credentials, normalize_path,
     run_git_command_with_timeout, run_git_command_with_timeout_secs, scan_dir_for_linkable_folders,
     validate_git_ref_name, validate_relative_normal_path, validate_single_normal_component,
 };
@@ -1279,19 +1279,12 @@ fn setup_project_worktree(
     }
 
     // Check if branch already exists locally via libgit2 (fallback to git CLI only if open fails).
-    let branch_exists = match git2::Repository::open(&main_proj_path) {
+    let branch_exists = match crate::git_ops::open_repo(&main_proj_path) {
         Ok(repo) => repo
             .find_branch(worktree_name, git2::BranchType::Local)
             .is_ok(),
-        Err(_) => git_command()
-            .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
-                "branch",
-                "--list",
-                "--",
-                worktree_name,
-            ])
+        Err(_) => git_command_in(&main_proj_path)
+            .args(["branch", "--list", "--", worktree_name])
             .output()
             .as_ref()
             .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
@@ -1327,10 +1320,8 @@ fn setup_project_worktree(
             worktree_name,
             proj_req.name
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "--",
@@ -1345,10 +1336,8 @@ fn setup_project_worktree(
             worktree_name,
             proj_req.name
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "--track",
@@ -1367,10 +1356,8 @@ fn setup_project_worktree(
             proj_req.name,
             proj_req.base_branch
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "-b",
@@ -1464,16 +1451,8 @@ fn setup_project_worktree(
 
             // Remove from git index only if it is actually tracked.
             if crate::git_ops::is_path_tracked_in_index(&wt_proj_path, folder_name) {
-                git_command()
-                    .args([
-                        "-C",
-                        wt_proj_path.to_string_lossy().as_ref(),
-                        "rm",
-                        "--cached",
-                        "-r",
-                        "--",
-                        folder_name,
-                    ])
+                git_command_in(&wt_proj_path)
+                    .args(["rm", "--cached", "-r", "--", folder_name])
                     .output()
                     .ok();
             }
@@ -2805,19 +2784,12 @@ pub fn add_project_to_worktree_in_workspace(
     crate::git_ops::fetch_single_branch_for_worktree(&main_proj_path, &request.base_branch, true)?;
 
     // Check if branch already exists locally via libgit2 (fallback to git CLI only if open fails).
-    let branch_exists = match git2::Repository::open(&main_proj_path) {
+    let branch_exists = match crate::git_ops::open_repo(&main_proj_path) {
         Ok(repo) => repo
             .find_branch(&branch_name, git2::BranchType::Local)
             .is_ok(),
-        Err(_) => git_command()
-            .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
-                "branch",
-                "--list",
-                "--",
-                &branch_name,
-            ])
+        Err(_) => git_command_in(&main_proj_path)
+            .args(["branch", "--list", "--", &branch_name])
             .output()
             .as_ref()
             .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
@@ -2854,10 +2826,8 @@ pub fn add_project_to_worktree_in_workspace(
             branch_name,
             request.project_name
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "--",
@@ -2872,10 +2842,8 @@ pub fn add_project_to_worktree_in_workspace(
             branch_name,
             request.project_name
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "--track",
@@ -2894,10 +2862,8 @@ pub fn add_project_to_worktree_in_workspace(
             request.project_name,
             request.base_branch
         );
-        git_command()
+        git_command_in(&main_proj_path)
             .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
                 "worktree",
                 "add",
                 "-b",
@@ -2987,16 +2953,8 @@ pub fn add_project_to_worktree_in_workspace(
 
             // Remove from git index only if it is actually tracked.
             if crate::git_ops::is_path_tracked_in_index(&wt_proj_path, folder_name) {
-                git_command()
-                    .args([
-                        "-C",
-                        wt_proj_path.to_string_lossy().as_ref(),
-                        "rm",
-                        "--cached",
-                        "-r",
-                        "--",
-                        folder_name,
-                    ])
+                git_command_in(&wt_proj_path)
+                    .args(["rm", "--cached", "-r", "--", folder_name])
                     .output()
                     .ok();
             }
@@ -3186,13 +3144,8 @@ pub fn deploy_to_main_impl(
             "[deploy] Detaching HEAD in worktree project '{}'",
             proj_name
         );
-        let detach_output = git_command()
-            .args([
-                "-C",
-                wt_proj_path.to_string_lossy().as_ref(),
-                "checkout",
-                "--detach",
-            ])
+        let detach_output = git_command_in(&wt_proj_path)
+            .args(["checkout", "--detach"])
             .output();
 
         match &detach_output {
@@ -3233,14 +3186,8 @@ pub fn deploy_to_main_impl(
             proj_name,
             wt_branch
         );
-        let switch_output = git_command()
-            .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
-                "checkout",
-                wt_branch,
-                "--",
-            ])
+        let switch_output = git_command_in(&main_proj_path)
+            .args(["checkout", wt_branch, "--"])
             .output();
 
         match switch_output {
@@ -3390,44 +3337,22 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
 
         // If force, fully discard all changes (staged, tracked, and untracked)
         if force {
-            git_command()
-                .args([
-                    "-C",
-                    main_proj_path.to_string_lossy().as_ref(),
-                    "reset",
-                    "HEAD",
-                ])
+            git_command_in(&main_proj_path)
+                .args(["reset", "HEAD"])
                 .output()
                 .ok();
-            git_command()
-                .args([
-                    "-C",
-                    main_proj_path.to_string_lossy().as_ref(),
-                    "checkout",
-                    "--",
-                    ".",
-                ])
+            git_command_in(&main_proj_path)
+                .args(["checkout", "--", "."])
                 .output()
                 .ok();
-            git_command()
-                .args([
-                    "-C",
-                    main_proj_path.to_string_lossy().as_ref(),
-                    "clean",
-                    "-fd",
-                ])
+            git_command_in(&main_proj_path)
+                .args(["clean", "-fd"])
                 .output()
                 .ok();
         }
 
-        let output = git_command()
-            .args([
-                "-C",
-                main_proj_path.to_string_lossy().as_ref(),
-                "checkout",
-                original_branch,
-                "--",
-            ])
+        let output = git_command_in(&main_proj_path)
+            .args(["checkout", original_branch, "--"])
             .output()
             .map_err(|e| format!("Failed to switch project '{}': {}", proj_name, e))?;
 
@@ -3459,14 +3384,8 @@ pub fn exit_main_occupation_impl(window_label: &str, force: bool) -> Result<(), 
             branch
         );
 
-        let output = git_command()
-            .args([
-                "-C",
-                wt_proj_path.to_string_lossy().as_ref(),
-                "checkout",
-                branch,
-                "--",
-            ])
+        let output = git_command_in(&wt_proj_path)
+            .args(["checkout", branch, "--"])
             .output();
 
         match output {

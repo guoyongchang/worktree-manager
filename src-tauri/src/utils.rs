@@ -468,6 +468,411 @@ pub(crate) fn git_command() -> Command {
     cmd
 }
 
+#[cfg(any(windows, test))]
+fn format_git_safe_directory_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_prefix = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\unc\") {
+        format!("//{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let mut normalized = without_prefix.replace('\\', "/");
+    while normalized.ends_with('/') {
+        let bytes = normalized.as_bytes();
+        let is_drive_root = bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/';
+        if is_drive_root || normalized == "/" || normalized == "//" {
+            break;
+        }
+        normalized.pop();
+    }
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn collect_worktree_and_commondir_candidates(repo_path: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+
+    push_unique(repo_path.to_path_buf());
+    let dot_git = repo_path.join(".git");
+    push_unique(dot_git.clone());
+
+    if dot_git.is_file() {
+        if let Ok(bytes) = std::fs::read(&dot_git) {
+            let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let content = String::from_utf8_lossy(stripped);
+            if let Some(raw_gitdir) = content.lines().find_map(|line| {
+                line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                    .strip_prefix("gitdir:")
+            }) {
+                let gitdir_str =
+                    raw_gitdir.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                if !gitdir_str.is_empty() {
+                    let parsed = PathBuf::from(gitdir_str);
+                    let gitdir = if parsed.is_absolute() {
+                        normalize_lexical_path(&parsed)
+                    } else {
+                        normalize_lexical_path(&repo_path.join(parsed))
+                    };
+                    push_unique(gitdir.clone());
+
+                    let commondir_file = gitdir.join("commondir");
+                    let common_dir = if commondir_file.is_file() {
+                        std::fs::read(&commondir_file).ok().and_then(|cb| {
+                            let cb_stripped = cb.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&cb);
+                            let raw_common = String::from_utf8_lossy(cb_stripped);
+                            let trimmed = raw_common
+                                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                let p = PathBuf::from(trimmed);
+                                let raw = if p.is_absolute() { p } else { gitdir.join(p) };
+                                Some(normalize_lexical_path(&raw))
+                            }
+                        })
+                    } else if gitdir
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some("worktrees")
+                    {
+                        gitdir
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map(Path::to_path_buf)
+                    } else {
+                        None
+                    };
+
+                    if let Some(common_dir) = common_dir {
+                        if let Some(main_repo) = common_dir.parent() {
+                            push_unique(main_repo.to_path_buf());
+                        }
+                        push_unique(common_dir.clone());
+                        if let Ok(canon_common) = std::fs::canonicalize(&common_dir) {
+                            if let Some(canon_main) = canon_common.parent() {
+                                push_unique(canon_main.to_path_buf());
+                            }
+                            push_unique(canon_common);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
+#[cfg(any(windows, test))]
+fn get_cmd_or_process_env(cmd: &Command, key: &str) -> Option<String> {
+    let mut found_override: Option<Option<String>> = None;
+    for (k, v) in cmd.get_envs() {
+        if k == OsStr::new(key) {
+            found_override = Some(v.map(|s| s.to_string_lossy().into_owned()));
+        }
+    }
+    match found_override {
+        Some(val) => val,
+        None => std::env::var(key).ok(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn append_git_safe_directory_envs(cmd: &mut Command, safe_dirs: &[String]) {
+    if safe_dirs.is_empty() {
+        return;
+    }
+    let initial_count = get_cmd_or_process_env(cmd, "GIT_CONFIG_COUNT")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let mut existing_safe_dirs = std::collections::HashSet::new();
+    for i in 0..initial_count {
+        let key_name = format!("GIT_CONFIG_KEY_{i}");
+        let val_name = format!("GIT_CONFIG_VALUE_{i}");
+        if get_cmd_or_process_env(cmd, &key_name).as_deref() == Some("safe.directory") {
+            if let Some(val) = get_cmd_or_process_env(cmd, &val_name) {
+                existing_safe_dirs.insert(val);
+            }
+        }
+    }
+
+    let mut next_count = initial_count;
+    for dir in safe_dirs {
+        if dir.is_empty() || !existing_safe_dirs.insert(dir.clone()) {
+            continue;
+        }
+        cmd.env(format!("GIT_CONFIG_KEY_{next_count}"), "safe.directory");
+        cmd.env(format!("GIT_CONFIG_VALUE_{next_count}"), dir);
+        next_count += 1;
+    }
+
+    if next_count != initial_count {
+        cmd.env("GIT_CONFIG_COUNT", next_count.to_string());
+    }
+}
+
+#[cfg(windows)]
+fn builtin_administrators_sid() -> Option<[u64; 9]> {
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, WinBuiltinAdministratorsSid, PSID, SECURITY_MAX_SID_SIZE,
+    };
+    let mut buf = [0u64; 9];
+    let mut size: u32 = SECURITY_MAX_SID_SIZE;
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as PSID,
+            &mut size,
+        )
+    };
+    if ok != 0 {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn current_user_in_administrators_group() -> bool {
+    static IS_UAC_ADMIN: OnceLock<bool> = OnceLock::new();
+    *IS_UAC_ADMIN.get_or_init(|| {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, TokenGroups, PSID, SID_AND_ATTRIBUTES, TOKEN_GROUPS,
+            TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let Some(mut admin_sid) = builtin_administrators_sid() else {
+            return false;
+        };
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return false;
+        }
+        let _guard = TokenGuard(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return false;
+        }
+
+        let min_bytes = (needed as usize).max(std::mem::size_of::<TOKEN_GROUPS>());
+        let mut buf = vec![0u64; min_bytes.div_ceil(8)];
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenGroups,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf_bytes as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+
+        let groups_ptr = buf.as_ptr() as *const TOKEN_GROUPS;
+        unsafe {
+            let count = (*groups_ptr).GroupCount as usize;
+            let max_entries = buf_bytes.saturating_sub(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+                / std::mem::size_of::<SID_AND_ATTRIBUTES>();
+            let safe_count = count.min(max_entries);
+            let entries = std::slice::from_raw_parts((*groups_ptr).Groups.as_ptr(), safe_count);
+            let admin_psid = admin_sid.as_mut_ptr() as PSID;
+            entries
+                .iter()
+                .any(|entry| !entry.Sid.is_null() && EqualSid(entry.Sid, admin_psid) != 0)
+        }
+    })
+}
+
+#[cfg(windows)]
+fn is_path_owned_by_builtin_administrators(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        EqualSid, GetFileSecurityW, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    let Some(mut admin_sid) = builtin_administrators_sid() else {
+        return false;
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            OWNER_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return false;
+    }
+
+    let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let sd_len = (sd_buf.len() * std::mem::size_of::<u64>()) as u32;
+    let ok = unsafe {
+        GetFileSecurityW(
+            wide.as_ptr(),
+            OWNER_SECURITY_INFORMATION,
+            sd_buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
+            sd_len,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut defaulted = 0;
+    let ok = unsafe {
+        GetSecurityDescriptorOwner(
+            sd_buf.as_mut_ptr() as PSECURITY_DESCRIPTOR,
+            &mut owner_sid,
+            &mut defaulted,
+        )
+    };
+    if ok == 0 || owner_sid.is_null() {
+        return false;
+    }
+
+    unsafe { EqualSid(owner_sid, admin_sid.as_mut_ptr() as PSID) != 0 }
+}
+
+pub(crate) fn configure_git_uac_safe_dir(cmd: &mut Command, repo_path: &Path) {
+    #[cfg(not(windows))]
+    {
+        let _ = (cmd, repo_path);
+    }
+    #[cfg(windows)]
+    {
+        if !current_user_in_administrators_group() {
+            return;
+        }
+        let candidates = collect_worktree_and_commondir_candidates(repo_path);
+        let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.exists()).collect();
+        if !existing
+            .iter()
+            .any(|p| is_path_owned_by_builtin_administrators(p))
+        {
+            return;
+        }
+
+        let mut safe_dirs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for p in existing {
+            if let Some(formatted) = format_git_safe_directory_path(&p.to_string_lossy()) {
+                if seen.insert(formatted.clone()) {
+                    safe_dirs.push(formatted);
+                }
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                if let Some(formatted) = format_git_safe_directory_path(&canon.to_string_lossy()) {
+                    if seen.insert(formatted.clone()) {
+                        safe_dirs.push(formatted);
+                    }
+                }
+            }
+        }
+        append_git_safe_directory_envs(cmd, &safe_dirs);
+    }
+}
+
+fn extract_git_target_path_from_command(cmd: &Command) -> Option<PathBuf> {
+    let mut args = cmd.get_args();
+    while let Some(arg) = args.next() {
+        if arg == OsStr::new("-C") {
+            if let Some(path) = args.next() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    cmd.get_current_dir().map(Path::to_path_buf)
+}
+
+pub(crate) fn git_command_in(path: &Path) -> Command {
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(path);
+    configure_git_uac_safe_dir(&mut cmd, path);
+    cmd
+}
+
 pub(crate) fn truncate_log_text(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
@@ -794,6 +1199,9 @@ fn run_command_with_timeout_inner(
     cancel_since: Option<(&Path, u64)>,
     verbose: bool,
 ) -> Result<Output, String> {
+    if let Some(repo_path) = extract_git_target_path_from_command(cmd) {
+        configure_git_uac_safe_dir(cmd, &repo_path);
+    }
     let start = Instant::now();
     let args_for_log: Vec<String> = cmd
         .get_args()
@@ -1999,5 +2407,172 @@ mod tests {
                 r"C:\Tools",
             ]
         );
+    }
+
+    #[test]
+    fn format_git_safe_directory_path_normalizes_unc_device_slashes_and_drive_roots() {
+        assert_eq!(
+            format_git_safe_directory_path(
+                r"\\?\D:\Project2\pms\worktrees\mango-erupt-bomb\projects\pms-parent\"
+            )
+            .as_deref(),
+            Some("D:/Project2/pms/worktrees/mango-erupt-bomb/projects/pms-parent")
+        );
+        assert_eq!(
+            format_git_safe_directory_path(r"D:\").as_deref(),
+            Some("D:/")
+        );
+        assert_eq!(
+            format_git_safe_directory_path(r"\\?\D:\").as_deref(),
+            Some("D:/")
+        );
+        assert_eq!(
+            format_git_safe_directory_path(r"\\?\UNC\server\share\repo\").as_deref(),
+            Some("//server/share/repo")
+        );
+        assert_eq!(
+            format_git_safe_directory_path("  //?/D:/repo/sub/  ").as_deref(),
+            Some("D:/repo/sub")
+        );
+        assert_eq!(format_git_safe_directory_path(""), None);
+        assert_eq!(format_git_safe_directory_path("   "), None);
+        assert_eq!(format_git_safe_directory_path(r"\\?\"), None);
+    }
+
+    #[test]
+    fn collect_worktree_and_commondir_candidates_resolves_gitfile_and_main_repo() {
+        let root = tempfile::tempdir().expect("create temp workspace");
+        let main_repo = root.path().join("projects").join("pms-parent");
+        let wt_repo = root
+            .path()
+            .join("worktrees")
+            .join("mango-erupt-bomb")
+            .join("projects")
+            .join("pms-parent");
+        std::fs::create_dir_all(&main_repo).expect("create main repo");
+        std::fs::create_dir_all(wt_repo.parent().unwrap()).expect("create wt parent");
+
+        let run_git_ok = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git_ok(&main_repo, &["init"]);
+        run_git_ok(&main_repo, &["checkout", "-b", "uat"]);
+        run_git_ok(&main_repo, &["config", "user.email", "test@example.com"]);
+        run_git_ok(&main_repo, &["config", "user.name", "Test User"]);
+        std::fs::write(main_repo.join("README.md"), "init\n").expect("write readme");
+        run_git_ok(&main_repo, &["add", "README.md"]);
+        run_git_ok(&main_repo, &["commit", "-m", "init"]);
+        run_git_ok(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-wt",
+                wt_repo.to_str().unwrap(),
+                "uat",
+            ],
+        );
+
+        let candidates = collect_worktree_and_commondir_candidates(&wt_repo);
+        let canon_main = std::fs::canonicalize(&main_repo).expect("canon main repo");
+        let canon_main_git = std::fs::canonicalize(main_repo.join(".git")).expect("canon main git");
+        let canon_gitdir =
+            std::fs::canonicalize(main_repo.join(".git").join("worktrees").join("pms-parent"))
+                .expect("canon gitdir");
+
+        assert!(candidates.contains(&wt_repo), "{candidates:?}");
+        assert!(candidates.contains(&wt_repo.join(".git")), "{candidates:?}");
+        assert!(candidates.contains(&canon_gitdir), "{candidates:?}");
+        assert!(candidates.contains(&canon_main_git), "{candidates:?}");
+        assert!(candidates.contains(&canon_main), "{candidates:?}");
+    }
+
+    #[test]
+    fn append_git_safe_directory_envs_preserves_existing_entries_and_is_idempotent() {
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_COUNT", "1");
+        cmd.env("GIT_CONFIG_KEY_0", "core.quotepath");
+        cmd.env("GIT_CONFIG_VALUE_0", "false");
+
+        let batch1 = vec!["D:/repo".to_string(), "D:/repo/.git".to_string()];
+        append_git_safe_directory_envs(&mut cmd, &batch1);
+
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_COUNT").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_KEY_0").as_deref(),
+            Some("core.quotepath")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_VALUE_0").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_KEY_1").as_deref(),
+            Some("safe.directory")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_VALUE_1").as_deref(),
+            Some("D:/repo")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_KEY_2").as_deref(),
+            Some("safe.directory")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_VALUE_2").as_deref(),
+            Some("D:/repo/.git")
+        );
+
+        // Repeated call with overlapping + duplicate dirs adds only the new unique entry.
+        let batch2 = vec![
+            "D:/repo".to_string(),
+            "D:/main".to_string(),
+            "D:/main".to_string(),
+        ];
+        append_git_safe_directory_envs(&mut cmd, &batch2);
+
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_COUNT").as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_KEY_3").as_deref(),
+            Some("safe.directory")
+        );
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_VALUE_3").as_deref(),
+            Some("D:/main")
+        );
+
+        // Purely duplicate call leaves count unchanged.
+        append_git_safe_directory_envs(&mut cmd, &["D:/repo".to_string(), "D:/main".to_string()]);
+        assert_eq!(
+            get_cmd_or_process_env(&cmd, "GIT_CONFIG_COUNT").as_deref(),
+            Some("4")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uac_sid_helpers_execute_cleanly() {
+        assert!(builtin_administrators_sid().is_some());
+        let _in_admins = current_user_in_administrators_group();
+        let temp = tempfile::tempdir().expect("create temp dir");
+        let _owned = is_path_owned_by_builtin_administrators(temp.path());
     }
 }

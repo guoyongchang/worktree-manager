@@ -216,19 +216,7 @@ pub fn scan_existing_projects_impl(
         }
 
         // Get current branch
-        let current_branch = git_command()
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&path)
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "unknown".to_string());
+        let current_branch = crate::git_ops::resolve_current_branch(&path, None);
 
         result.push(crate::types::ExistingProjectInfo {
             name,
@@ -348,19 +336,7 @@ pub fn import_external_project_impl(
     if dest.exists() {
         let is_registered = config.projects.iter().any(|p| p.name == folder_name);
         // Get current branch
-        let current_branch = git_command()
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&dest)
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "unknown".to_string());
+        let current_branch = crate::git_ops::resolve_current_branch(&dest, None);
         return Ok(crate::types::ExistingProjectInfo {
             name: folder_name,
             current_branch,
@@ -381,19 +357,7 @@ pub fn import_external_project_impl(
     copy_dir_recursive(&source, &dest).map_err(|e| friendly_fs_error("复制项目失败", &e))?;
 
     // Get current branch of the copied project
-    let current_branch = git_command()
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&dest)
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let current_branch = crate::git_ops::resolve_current_branch(&dest, None);
 
     log::info!(
         "[git] Successfully imported project '{}' (branch: {})",

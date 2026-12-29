@@ -419,6 +419,7 @@ pub fn run() {
 
     // Install rustls CryptoProvider before any TLS usage (required by rustls 0.23+)
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    git_ops::ensure_git2_initialized();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
