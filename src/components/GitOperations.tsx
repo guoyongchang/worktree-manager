@@ -968,7 +968,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
       )}
       {success && (
         <div
-          className={`p-2 bg-green-900/40 border border-green-800/50 rounded text-green-300 text-xs transition-opacity duration-200 cursor-pointer flex items-center justify-between gap-2 ${dismissing === 'success' ? 'opacity-0' : 'opacity-100'}`}
+          className={`p-2 bg-[var(--color-success)]/10 border border-[var(--color-success)]/30 rounded text-[var(--color-success)] text-xs transition-opacity duration-200 cursor-pointer flex items-center justify-between gap-2 ${dismissing === 'success' ? 'opacity-0' : 'opacity-100'}`}
           onClick={() => { clearTimeout(successTimerRef.current); setSuccess(null); setDismissing(null); }}
         >
           <span className="whitespace-pre-wrap">{success}</span>
@@ -1023,7 +1023,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
         </div>
       )}
 
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <div className="text-xs text-[var(--color-text-secondary)]">
           {loading ? (
             <span className="flex items-center gap-1">
@@ -1031,7 +1031,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
               {t('common.loading')}
             </span>
           ) : stats ? (
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5">
               <span>{t('git.aheadCommits', { count: stats.ahead })}</span>
               <span>{t('git.behindCommits', { count: stats.behind })}</span>
               <span>{t('git.changedFiles', { count: stats.changed_files })}</span>
@@ -1043,19 +1043,19 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
           size="sm"
           onClick={() => { if (!isProjectGitBusy(projectPath)) void handleRefresh(); }}
           disabled={loading || actionsDisabled}
-          className="h-6 px-2"
+          className="h-6 px-2 max-sm:h-8 max-sm:w-8 max-sm:p-0 shrink-0"
         >
           <RefreshIcon className={`w-3 h-3 ${(loading || fetchingSyncing) ? 'animate-spin' : ''}`} />
         </Button>
       </div>
       <div className="flex flex-col gap-2">
-        <div className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2">
           <Button
             variant="secondary"
             size="sm"
             onClick={() => { if (!isProjectGitBusy(projectPath)) void runGitAction('sync', () => syncWithBaseBranch(projectPath, baseBranch)); }}
             disabled={loading || baseBranchExists === false || actionsDisabled}
-            className={`text-xs min-w-0${activeAction === 'sync' ? ' disabled:opacity-100' : ''}`}
+            className={`text-xs min-w-0 max-sm:h-10${activeAction === 'sync' ? ' disabled:opacity-100' : ''}`}
             title={baseBranchExists === false ? t('git.remoteBranchNotExists', { branch: baseBranch }) : ''}
           >
             <SyncIcon className="w-3 h-3 mr-1 shrink-0" />
@@ -1067,7 +1067,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
             size="sm"
             onClick={() => { if (!isProjectGitBusy(projectPath)) void runGitAction('pull', () => pullCurrentBranch(projectPath)); }}
             disabled={loading || actionsDisabled}
-            className={`text-xs min-w-0${activeAction === 'pull' ? ' disabled:opacity-100' : ''}`}
+            className={`text-xs min-w-0 max-sm:h-10${activeAction === 'pull' ? ' disabled:opacity-100' : ''}`}
           >
             <DownloadIcon className="w-3 h-3 mr-1 shrink-0" />
             <span className="truncate">{activeAction === 'pull' ? t('git.pulling') : t('git.pull')}</span>
@@ -1078,7 +1078,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
             size="sm"
             onClick={handleCommitAndPush}
             disabled={loading || actionsDisabled || committing}
-            className={`text-xs min-w-0${activeAction === 'push' || committing ? ' disabled:opacity-100' : ''}`}
+            className={`text-xs min-w-0 max-sm:h-10${activeAction === 'push' || committing ? ' disabled:opacity-100' : ''}`}
           >
             <UploadIcon className="w-3 h-3 mr-1 shrink-0" />
             <span className="truncate">
@@ -1094,7 +1094,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
         </div>
 
         <TooltipProvider delayDuration={300}>
-        <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 min-[340px]:grid-cols-2 gap-2">
           {(() => {
             const mergeTestTip = formatBranchBlockTip(mergeTestBranchBlock, testBranch)
               || (testBranchExists === false ? t('git.remoteBranchNotExists', { branch: testBranch }) : '')
@@ -1105,7 +1105,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                 size="sm"
                 onClick={handleMergeTestClick}
                 disabled={loading || !!mergeTestBranchBlock || testBranchExists === false || actionsDisabled || (stats?.ahead_of_test ?? 0) >= 100}
-                className={`text-xs min-w-0 w-full${activeAction === 'mergeTest' ? ' disabled:opacity-100' : ''}`}
+                className={`text-xs min-w-0 w-full max-sm:h-10${activeAction === 'mergeTest' ? ' disabled:opacity-100' : ''}`}
               >
                 <GitMergeIcon className="w-3 h-3 mr-1 shrink-0" />
                 <span className="truncate">{activeAction === 'mergeTest' ? t('git.merging') : t('git.mergeToBranch', { branch: testBranch })}</span>
@@ -1129,10 +1129,10 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                 size="sm"
                 onClick={handleMergeBaseClick}
                 disabled={loading || !!mergeBaseBranchBlock || baseBranchExists === false || actionsDisabled || (stats?.ahead ?? 0) >= 100}
-                className={`text-xs min-w-0 w-full border-orange-800/40 hover:bg-orange-900/20 hover:border-orange-700/50${activeAction === 'mergeBase' ? ' disabled:opacity-100' : ''}`}
+                className={`text-xs min-w-0 w-full max-sm:h-10 border-orange-500/40 hover:bg-orange-500/10 hover:border-orange-500/60${activeAction === 'mergeBase' ? ' disabled:opacity-100' : ''}`}
               >
-                <GitMergeIcon className="w-3 h-3 mr-1 shrink-0 text-orange-400" />
-                <span className="truncate text-orange-300">{activeAction === 'mergeBase' ? t('git.merging') : t('git.mergeToBranch', { branch: baseBranch })}</span>
+                <GitMergeIcon className="w-3 h-3 mr-1 shrink-0 text-orange-400 [[data-theme$='-light']_&]:text-orange-600" />
+                <span className="truncate text-orange-300 [[data-theme$='-light']_&]:text-orange-700">{activeAction === 'mergeBase' ? t('git.merging') : t('git.mergeToBranch', { branch: baseBranch })}</span>
               </Button>
             );
             return mergeBaseTip ? (
@@ -1198,7 +1198,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
               {prefixConfig.enabled && prefix && (
                 <div
                   onClick={handlePrefixToContent}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--color-accent)]/10 border-b border-[var(--color-border)]/50 text-xs text-blue-300 cursor-pointer hover:bg-[var(--color-accent)]/15 transition-colors select-none"
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--color-accent)]/10 border-b border-[var(--color-border)]/50 text-xs text-[var(--color-accent)] cursor-pointer hover:bg-[var(--color-accent)]/15 transition-colors select-none"
                   title={t('git.clickPrefixToEdit', '点击将前缀转换为可编辑内容')}
                 >
                   <Pencil className="w-3 h-3 text-[var(--color-accent)]/70 shrink-0" />
@@ -1213,7 +1213,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                 }}
                 placeholder={generatingMessage ? t('git.generating') : t('git.commitMessagePlaceholder', '输入 commit 内容...')}
                 disabled={generatingMessage}
-                className="w-full bg-transparent p-3 text-sm text-[var(--color-text-primary)] placeholder-[var(--color-text-muted)] resize-none focus:outline-none"
+                className="w-full bg-transparent p-3 text-base sm:text-sm text-[var(--color-text-primary)] placeholder-[var(--color-text-muted)] resize-none focus:outline-none"
                 rows={4}
               />
             </div>
@@ -1238,7 +1238,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                         onClick={() => handlePrefixChange(i)}
                         className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
                           selectedPrefixIndex === i
-                            ? 'bg-[var(--color-accent)] text-white'
+                            ? 'bg-[var(--color-accent)] text-[var(--color-accent-fg)]'
                             : 'bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]'
                         }`}
                       >
@@ -1249,7 +1249,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                       onClick={handlePrefixToContent}
                       className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
                         selectedPrefixIndex === prefixConfig.templates.length
-                          ? 'bg-[var(--color-accent)]/80 text-white'
+                          ? 'bg-[var(--color-accent)]/80 text-[var(--color-accent-fg)]'
                           : 'bg-[var(--color-bg-surface)] text-[var(--color-text-muted)] hover:bg-[var(--color-bg-elevated)]'
                       }`}
                     >
@@ -1259,7 +1259,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
 
                   {/* Mobile: native dropdown */}
                   <select
-                    className="min-[480px]:hidden w-full h-8 text-xs border rounded px-2"
+                    className="min-[480px]:hidden w-full bg-[var(--color-bg-surface)] border border-[var(--color-border)] text-[var(--color-text-primary)] rounded-md h-10 px-2.5 text-base focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)]/40 disabled:opacity-50"
                     value={selectedPrefixIndex}
                     onChange={(e) => handlePrefixChange(Number(e.target.value))}
                     disabled={generatingMessage}
@@ -1289,7 +1289,7 @@ export const GitOperations = forwardRef<GitOperationsHandle, GitOperationsProps>
                 size="sm"
                 onClick={handleRegenerateMessage}
                 disabled={generatingMessage}
-                className="text-xs shrink-0"
+                className="text-xs shrink-0 max-sm:h-10"
               >
                 <RefreshIcon className={`w-3 h-3 mr-1 ${generatingMessage ? 'animate-spin' : ''}`} />
                 {t('git.regenerate')}

@@ -1,5 +1,6 @@
 import type { FC } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Lock } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -132,9 +133,9 @@ export const GlobalDialogs: FC<GlobalDialogsProps> = ({
               { keys: 'Alt V', desc: t('app.shortcutVoice') },
               { keys: 'Escape', desc: t('app.shortcutEscape') },
             ].map(({ keys, desc }) => (
-              <div key={keys} className="flex items-center justify-between py-1.5 px-1">
+              <div key={keys} className="flex items-center justify-between gap-3 py-1.5 px-1">
                 <span className="text-sm text-[var(--color-text-secondary)]">{desc}</span>
-                <div className="flex gap-1">
+                <div className="flex gap-1 shrink-0">
                   {keys.split(' ').map((k) => (
                     <kbd key={k} className="px-2 py-0.5 bg-[var(--color-bg-elevated)] border border-[var(--color-border)] rounded text-xs font-mono text-[var(--color-text-secondary)]">{k}</kbd>
                   ))}
@@ -162,13 +163,13 @@ export const GlobalDialogs: FC<GlobalDialogsProps> = ({
               value={share.ngrokTokenInput}
               onChange={(e) => share.setNgrokTokenInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') share.handleSaveNgrokToken(); }}
-              className="font-mono text-sm"
+              className="font-mono"
             />
           </div>
-          <DialogFooter className="flex items-center justify-between sm:justify-between">
+          <DialogFooter className="flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <button
               type="button"
-              className="text-xs text-[var(--color-accent)] hover:text-blue-300 underline transition-colors"
+              className="text-xs text-[var(--color-accent)] hover:text-[var(--color-accent-hover)] underline transition-colors self-start sm:self-auto"
               onClick={() => {
                 share.setShowNgrokTokenDialog(false);
                 onOpenSettings();
@@ -176,11 +177,11 @@ export const GlobalDialogs: FC<GlobalDialogsProps> = ({
             >
               {t('settings.goToSettings')}
             </button>
-            <div className="flex gap-2">
-              <Button variant="secondary" onClick={() => share.setShowNgrokTokenDialog(false)}>
+            <div className="flex gap-2 max-sm:w-full">
+              <Button variant="secondary" onClick={() => share.setShowNgrokTokenDialog(false)} className="max-sm:flex-1">
                 {t('common.cancel')}
               </Button>
-              <Button onClick={share.handleSaveNgrokToken} disabled={share.savingNgrokToken || !share.ngrokTokenInput.trim()}>
+              <Button onClick={share.handleSaveNgrokToken} disabled={share.savingNgrokToken || !share.ngrokTokenInput.trim()} className="max-sm:flex-1">
                 {share.savingNgrokToken ? t('app.savingToken') : t('app.saveAndStart')}
               </Button>
             </div>
@@ -222,10 +223,15 @@ export const GlobalDialogs: FC<GlobalDialogsProps> = ({
         <DialogContent className="max-w-[440px]">
           <DialogHeader>
             <DialogTitle>{t('share.disclaimerTitle', '分享须知')}</DialogTitle>
-            <DialogDescription className="space-y-3 pt-2 text-left">
-              <p>{t('share.disclaimerPolicy', '开启分享功能后，您的 Workspace 将可通过网络被其他设备访问。请确保您已了解并遵守所在公司/组织的安全政策和数据共享规定。')}</p>
-              <p className="font-medium text-[var(--color-text-secondary)]">🔒 {t('share.disclaimerEncryption', '所有分享连接均通过加密通道传输（HTTPS/WSS），隧道服务不会存储或截取任何数据，您的代码和工作内容始终受到端到端加密保护。')}</p>
-              <p className="text-[var(--color-text-muted)] text-xs">{t('share.disclaimerResponsibility', '使用分享功能即代表您已知悉上述信息并自行承担相关合规责任。')}</p>
+            <DialogDescription asChild>
+              <div className="space-y-3 pt-2 text-left text-sm text-[var(--color-text-secondary)]">
+                <p>{t('share.disclaimerPolicy', '开启分享功能后，您的 Workspace 将可通过网络被其他设备访问。请确保您已了解并遵守所在公司/组织的安全政策和数据共享规定。')}</p>
+                <p className="font-medium text-[var(--color-text-secondary)] flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-[var(--color-accent)] shrink-0 mt-0.5" />
+                  <span>{t('share.disclaimerEncryption', '所有分享连接均通过加密通道传输（HTTPS/WSS），隧道服务不会存储或截取任何数据，您的代码和工作内容始终受到端到端加密保护。')}</span>
+                </p>
+                <p className="text-[var(--color-text-muted)] text-xs">{t('share.disclaimerResponsibility', '使用分享功能即代表您已知悉上述信息并自行承担相关合规责任。')}</p>
+              </div>
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="flex gap-2">

@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect, type FC } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -216,7 +217,7 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
         onValueChange={(value) => updateBaseBranch(proj.name, value)}
         disabled={adding}
       >
-        <SelectTrigger className="h-7 w-24 text-xs">
+        <SelectTrigger className="h-8 sm:h-7 w-24 text-xs">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -248,7 +249,7 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
         }`}
         onClick={() => toggleProject(proj.name, proj.base_branch)}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <Checkbox
               checked={isSelected}
@@ -306,7 +307,7 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
           ) : (
             <div className="space-y-3">
               <div>
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <label className="block text-sm font-medium text-[var(--color-text-secondary)]">
                     {t('addProjectToWorktree.selectProject')}
                   </label>
@@ -350,7 +351,7 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
                 )}
 
                 {viewMode === 'byTag' && tagGroups ? (
-                  <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
+                  <div className="space-y-2 max-h-[45dvh] sm:max-h-[50vh] overflow-y-auto pr-1">
                     {tagGroups.map(({ tag, projects: groupProjects }) => {
                       const tagId = tag?.id ?? '__untagged__';
                       const isCollapsed = collapsedGroups.has(tagId);
@@ -381,9 +382,11 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
                             className="flex items-center gap-2.5 px-3 py-2 cursor-pointer select-none hover:bg-[var(--color-bg-elevated)] transition-colors"
                             onClick={() => toggleGroupCollapse(tagId)}
                           >
-                            <span className="text-xs text-[var(--color-text-muted)]">
-                              {isCollapsed ? '▶' : '▼'}
-                            </span>
+                            {isCollapsed ? (
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-muted)] shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--color-text-muted)] shrink-0" />
+                            )}
                             <Checkbox
                               checked={groupAllSelected}
                               onChange={() => {}}
@@ -413,7 +416,7 @@ export const AddProjectToWorktreeModal: FC<AddProjectToWorktreeModalProps> = ({
                   </div>
                 ) : (
                   // Flat list view
-                  <div className="space-y-2 max-h-[50vh] overflow-y-auto pr-1">
+                  <div className="space-y-2 max-h-[45dvh] sm:max-h-[50vh] overflow-y-auto pr-1">
                     {availableProjects.map(proj => renderProjectRow(proj, true))}
                   </div>
                 )}

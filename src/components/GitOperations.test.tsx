@@ -960,4 +960,111 @@ describe('GitOperations', () => {
       await secondPromise;
     });
   });
+
+  it('uses mobile-friendly button grids, touch heights, and theme tokens', async () => {
+    backend.syncWithBaseBranch.mockResolvedValue('Synced');
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath="/tmp/worktree/mobile-api"
+          projectName="mobile-api"
+          baseBranch="main"
+          testBranch="test"
+          currentBranch="feat/mobile"
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const syncBtn = screen.getByRole('button', { name: 'git.syncBranch' });
+    const pullBtn = screen.getByRole('button', { name: 'git.pull' });
+    const pushBtn = screen.getByRole('button', { name: 'git.pushLabel' });
+    const mergeButtons = screen.getAllByRole('button', { name: 'git.mergeToBranch' });
+
+    expect(syncBtn.parentElement?.className).toContain('min-[360px]:grid-cols-3');
+    expect(mergeButtons[0].parentElement?.className).toContain('min-[340px]:grid-cols-2');
+
+    for (const btn of [syncBtn, pullBtn, pushBtn, mergeButtons[0], mergeButtons[1]]) {
+      expect(btn.className).toContain('max-sm:h-10');
+    }
+
+    expect(mergeButtons[1].className).toContain('border-orange-500/40');
+    expect(mergeButtons[1].querySelector('span')?.className).toContain("[[data-theme$='-light']_&]:text-orange-700");
+
+    const allButtons = screen.getAllByRole('button');
+    const refreshBtn = allButtons.find((b) => b.className.includes('max-sm:w-8'));
+    expect(refreshBtn).toBeDefined();
+    expect(refreshBtn?.className).toContain('max-sm:h-8');
+
+    await act(async () => {
+      fireEvent.click(syncBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const successText = screen.getByText('Synced');
+    expect(successText.parentElement?.className).toContain('bg-[var(--color-success)]/10');
+    expect(successText.parentElement?.className).toContain('text-[var(--color-success)]');
+    expect(successText.parentElement?.className).not.toContain('bg-green-900/40');
+  });
+
+  it('styles commit dialog mobile select, textarea, and theme-aware prefix pills', async () => {
+    backend.getBranchDiffStats.mockResolvedValue({
+      ahead: 0,
+      behind: 0,
+      ahead_of_test: 0,
+      changed_files: 2,
+      insertions: 4,
+      deletions: 1,
+      files: [],
+    });
+    backend.getCommitAiEnabled.mockResolvedValue(false);
+    backend.getCommitPrefixConfig.mockResolvedValue({
+      templates: ['[feat]', '[fix]'],
+      enabled: true,
+      default_index: 0,
+    });
+
+    await act(async () => {
+      render(
+        <GitOperations
+          projectPath="/tmp/worktree/commit-mobile"
+          projectName="commit-mobile"
+          baseBranch="main"
+          testBranch="test"
+          currentBranch="feat/commit-ui"
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'git.commitAndPush' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const textarea = screen.getByPlaceholderText('git.commitMessagePlaceholder');
+    expect(textarea.className).toContain('text-base');
+    expect(textarea.className).toContain('sm:text-sm');
+
+    const prefixBar = screen.getByTitle('git.clickPrefixToEdit');
+    expect(prefixBar.className).toContain('text-[var(--color-accent)]');
+    expect(prefixBar.className).not.toContain('text-blue-300');
+
+    const selectedPill = screen.getByRole('button', { name: '[feat]' });
+    expect(selectedPill.className).toContain('text-[var(--color-accent-fg)]');
+    expect(selectedPill.className).not.toContain('text-white');
+
+    const mobileSelect = screen.getByRole('combobox') as HTMLSelectElement;
+    expect(mobileSelect.className).toContain('bg-[var(--color-bg-surface)]');
+    expect(mobileSelect.className).toContain('h-10');
+    expect(mobileSelect.className).toContain('text-base');
+
+    fireEvent.change(mobileSelect, { target: { value: '1' } });
+    expect(screen.getByRole('button', { name: '[fix]' }).className).toContain('text-[var(--color-accent-fg)]');
+  });
 });

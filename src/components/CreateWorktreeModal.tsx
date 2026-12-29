@@ -1,5 +1,6 @@
 import { useMemo, useState, useEffect, useRef, type FC } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AlertTriangle, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -192,11 +193,11 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[560px] max-h-[80vh] overflow-hidden p-0">
-        <DialogHeader className="p-5 border-b border-[var(--color-border)]">
+      <DialogContent className="max-w-[560px] flex flex-col gap-0 max-h-[88dvh] sm:max-h-[80vh] overflow-hidden max-sm:overflow-hidden p-0 max-sm:p-0 max-sm:before:mt-2.5 max-sm:before:mb-0.5">
+        <DialogHeader className="p-4 sm:p-5 pr-12 text-left border-b border-[var(--color-border)] shrink-0">
           <DialogTitle>{t('createWorktree.title')}</DialogTitle>
         </DialogHeader>
-        <div className="p-5 overflow-y-auto max-h-[60vh]">
+        <div className="p-4 sm:p-5 flex-1 min-h-0 overflow-y-auto">
           <div className="mb-5">
             <label className="block text-sm font-medium text-[var(--color-text-secondary)] mb-2">{t('createWorktree.nameLabel')}</label>
             <Input
@@ -215,11 +216,9 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
 
           {/* Folder alias section — shown when non-ASCII characters detected */}
           {hasNonAscii && nameValidation.valid && (
-            <div className="mb-5 p-3 rounded-lg border border-amber-500/30 bg-amber-500/5">
+            <div className="mb-5 p-3 rounded-lg border border-[var(--color-warning)]/30 bg-[var(--color-warning)]/10">
               <div className="flex items-start gap-2 mb-2">
-                <svg className="w-4 h-4 text-[var(--color-warning)] mt-0.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
-                </svg>
+                <AlertTriangle className="w-4 h-4 text-[var(--color-warning)] mt-0.5 shrink-0" />
                 <p className="text-xs text-[var(--color-warning)]/90">{t('createWorktree.nonAsciiWarning')}</p>
               </div>
               <label className="flex items-center gap-2 cursor-pointer mb-2">
@@ -237,18 +236,16 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
                       value={folderAlias}
                       onChange={(e) => onFolderAliasChange(e.target.value)}
                       placeholder="apple-brave-crane"
-                      className={`flex-1 text-sm h-8 ${aliasValidation.error ? 'border-[var(--color-error)] focus:border-[var(--color-error)]' : ''}`}
+                      className={`flex-1 h-10 sm:h-8 text-base sm:text-sm ${aliasValidation.error ? 'border-[var(--color-error)] focus:border-[var(--color-error)]' : ''}`}
                     />
                     <Button
                       variant="secondary"
                       size="sm"
                       onClick={handleRegenerate}
-                      className="h-8 px-2 shrink-0"
+                      className="h-10 sm:h-8 px-2.5 sm:px-2 shrink-0"
                       type="button"
                     >
-                      <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                      </svg>
+                      <RefreshCw className="w-3.5 h-3.5" />
                     </Button>
                   </div>
                   {aliasValidation.error && (
@@ -311,9 +308,11 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
                         className="flex items-center gap-2.5 px-3 py-2 cursor-pointer select-none hover:bg-[var(--color-bg-elevated)] transition-colors"
                         onClick={() => toggleGroupCollapse(tagId)}
                       >
-                        <span className="text-xs text-[var(--color-text-muted)]">
-                          {isCollapsed ? '▶' : '▼'}
-                        </span>
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-muted)] shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--color-text-muted)] shrink-0" />
+                        )}
                         <Checkbox
                           checked={allSelected}
                           onChange={() => {}}
@@ -342,19 +341,19 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
                               }`}
                               onClick={() => onToggleProject(proj.name, proj.base_branch)}
                             >
-                              <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-3 min-w-0 flex-1">
                                   <Checkbox checked={selectedProjects.has(proj.name)} onChange={() => {}} />
-                                  <span className="font-medium text-[var(--color-text-primary)]">{proj.name}</span>
+                                  <span className="font-medium text-[var(--color-text-primary)] break-words">{proj.name}</span>
                                 </div>
                                 {selectedProjects.has(proj.name) && (
-                                  <div className="flex items-center gap-2" onClick={e => e.stopPropagation()}>
+                                  <div className="flex items-center gap-2 shrink-0" onClick={e => e.stopPropagation()}>
                                     <span className="text-xs text-[var(--color-text-secondary)]">Base:</span>
                                     <Select
                                       value={selectedProjects.get(proj.name) || proj.base_branch}
                                       onValueChange={(value) => onUpdateBaseBranch(proj.name, value)}
                                     >
-                                      <SelectTrigger className="h-7 w-24 text-xs">
+                                      <SelectTrigger className="h-8 sm:h-7 w-24 text-xs">
                                         <SelectValue />
                                       </SelectTrigger>
                                       <SelectContent>
@@ -389,13 +388,13 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
                     }`}
                     onClick={() => onToggleProject(proj.name, proj.base_branch)}
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
                         <Checkbox checked={selectedProjects.has(proj.name)} onChange={() => {}} />
-                        <div>
-                          <span className="font-medium text-[var(--color-text-primary)]">{proj.name}</span>
+                        <div className="min-w-0">
+                          <span className="font-medium text-[var(--color-text-primary)] break-words">{proj.name}</span>
                           {getProjectTags(proj.name).length > 0 && (
-                            <div className="flex gap-1 mt-0.5">
+                            <div className="flex flex-wrap gap-1 mt-0.5">
                               {getProjectTags(proj.name).map(tag => (
                                 <span
                                   key={tag.id}
@@ -410,13 +409,13 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
                         </div>
                       </div>
                       {selectedProjects.has(proj.name) && (
-                        <div className="flex items-center gap-2" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-2 shrink-0" onClick={e => e.stopPropagation()}>
                           <span className="text-xs text-[var(--color-text-secondary)]">Base:</span>
                           <Select
                             value={selectedProjects.get(proj.name) || proj.base_branch}
                             onValueChange={(value) => onUpdateBaseBranch(proj.name, value)}
                           >
-                            <SelectTrigger className="h-7 w-24 text-xs">
+                            <SelectTrigger className="h-8 sm:h-7 w-24 text-xs">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
@@ -438,7 +437,7 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
           </div>
         </div>
         {creating && (
-          <div className="px-5 pb-1">
+          <div className="px-4 sm:px-5 py-2 shrink-0">
             <div className="flex items-center gap-2 text-xs text-[var(--color-accent)]/80">
               <div className="flex-1 h-1 bg-[var(--color-bg-elevated)] rounded-full overflow-hidden">
                 <div className="h-full rounded-full animate-progress-indeterminate" />
@@ -447,7 +446,7 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
             </div>
           </div>
         )}
-        <div className="flex items-center justify-between p-5 border-t border-[var(--color-border)]">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between p-4 sm:p-5 max-sm:pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-[var(--color-border)] shrink-0">
           <label className="flex items-center gap-2 cursor-pointer select-none">
             <Checkbox
               checked={syncBeforeCreate}
@@ -456,11 +455,12 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
             />
             <span className="text-xs text-[var(--color-text-secondary)]">{t('createWorktree.syncBeforeCreate', '创建前同步 Base')}</span>
           </label>
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={creating}>{t('common.cancel')}</Button>
+          <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2 max-sm:w-full">
+            <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={creating} className="max-sm:w-full">{t('common.cancel')}</Button>
             <Button
               onClick={onSubmit}
               disabled={!canSubmit}
+              className="max-sm:w-full"
             >
               {creating ? t('common.creating') : t('createWorktree.createCount', { count: selectedProjects.size })}
             </Button>
