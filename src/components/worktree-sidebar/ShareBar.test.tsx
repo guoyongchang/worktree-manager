@@ -11,6 +11,7 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/lib/backend', () => ({
   getLastSharePort: vi.fn().mockResolvedValue(0),
+  isTauri: () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window,
 }));
 
 describe('ShareBar', () => {
@@ -47,12 +48,43 @@ describe('ShareBar', () => {
     expect(screen.queryByText('share.wmsDisconnected')).not.toBeInTheDocument();
   });
 
-  it('does not render the obsolete admin warning on Windows Tauri (asInvoker)', async () => {
+  it.each([
+    {
+      label: 'renders admin warning on Windows Tauri in active ShareBar and ShareConfigDialog',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      hasTauri: true,
+      expectedWarning: true,
+    },
+    {
+      label: 'does not render admin warning on non-Windows Tauri (macOS)',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      hasTauri: true,
+      expectedWarning: false,
+    },
+    {
+      label: 'does not render admin warning on Windows outside Tauri (browser mode)',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      hasTauri: false,
+      expectedWarning: false,
+    },
+  ])('$label', async ({ userAgent, hasTauri, expectedWarning }) => {
     Object.defineProperty(navigator, 'userAgent', {
       configurable: true,
-      value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      value: userAgent,
     });
-    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    if (hasTauri) {
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    } else {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+
+    const assertWarning = () => {
+      if (expectedWarning) {
+        expect(screen.getByText('share.adminWarning')).toBeInTheDocument();
+      } else {
+        expect(screen.queryByText('share.adminWarning')).not.toBeInTheDocument();
+      }
+    };
 
     const { rerender } = render(
       <ShareBar
@@ -69,7 +101,7 @@ describe('ShareBar', () => {
       />
     );
 
-    expect(screen.queryByText('share.adminWarning')).not.toBeInTheDocument();
+    assertWarning();
 
     // Also verify the ShareConfigDialog when opened in inactive mode
     rerender(
@@ -87,6 +119,6 @@ describe('ShareBar', () => {
     await waitFor(() => {
       expect(screen.getByText('share.shareSettings')).toBeInTheDocument();
     });
-    expect(screen.queryByText('share.adminWarning')).not.toBeInTheDocument();
+    assertWarning();
   });
 });
