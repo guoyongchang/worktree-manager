@@ -131,6 +131,9 @@ describe('CreateWorktreeModal folder alias uppercase support', () => {
     const dialog = screen.getByRole('dialog');
     expect(dialog.className).toContain('max-sm:bottom-0');
     expect(dialog.className).toContain('flex-col');
+    expect(dialog.className).toContain("max-sm:before:content-['']");
+    expect(dialog.className).toContain('max-sm:before:w-9');
+    expect(dialog.className).toContain('max-sm:before:rounded-full');
 
     const nameInput = screen.getByPlaceholderText('feature-login-page');
     expect(nameInput.className).toContain('text-base');

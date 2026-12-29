@@ -137,6 +137,8 @@ describe('AddProjectToWorktreeModal multi-select', () => {
 
     const dialog = screen.getByRole('dialog');
     expect(dialog.className).toContain('max-sm:bottom-0');
+    expect(dialog.className).toContain("max-sm:before:content-['']");
+    expect(dialog.className).toContain('max-sm:before:rounded-full');
 
     const flatList = screen.getByText('erp.css.net').closest('div.overflow-y-auto');
     expect(flatList?.className).toContain('max-h-[45dvh]');

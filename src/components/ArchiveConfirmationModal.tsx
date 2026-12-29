@@ -29,6 +29,9 @@ export const ArchiveConfirmationModal: FC<ArchiveConfirmationModalProps> = ({
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-xl flex items-end sm:items-center justify-center z-50">
       <div className="bg-[var(--color-bg-surface)] border border-[var(--color-border)] w-full sm:w-[520px] max-h-[88dvh] sm:max-h-[80vh] rounded-t-xl sm:rounded-lg max-sm:border-x-0 max-sm:border-b-0 max-sm:pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col overflow-hidden shadow-2xl">
+        <div className="flex justify-center pt-2.5 pb-1 shrink-0 sm:hidden" aria-hidden="true">
+          <div className="h-1 w-9 rounded-full bg-[var(--color-border)]" />
+        </div>
         <div className="p-4 sm:p-5 border-b border-[var(--color-border)] shrink-0">
           <h3 className="text-lg font-semibold text-[var(--color-text-primary)]">{t('archive.title')}</h3>
           <p className="text-sm text-[var(--color-text-secondary)] mt-1 select-text break-words">

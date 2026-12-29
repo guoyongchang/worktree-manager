@@ -193,7 +193,7 @@ export const CreateWorktreeModal: FC<CreateWorktreeModalProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[560px] flex flex-col gap-0 max-h-[88dvh] sm:max-h-[80vh] overflow-hidden max-sm:overflow-hidden p-0 max-sm:p-0">
+      <DialogContent className="max-w-[560px] flex flex-col gap-0 max-h-[88dvh] sm:max-h-[80vh] overflow-hidden max-sm:overflow-hidden p-0 max-sm:p-0 max-sm:before:mt-2.5 max-sm:before:mb-0.5">
         <DialogHeader className="p-4 sm:p-5 pr-12 text-left border-b border-[var(--color-border)] shrink-0">
           <DialogTitle>{t('createWorktree.title')}</DialogTitle>
         </DialogHeader>
