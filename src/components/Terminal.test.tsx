@@ -23,6 +23,7 @@ const mockWsManager = vi.hoisted(() => ({
 }));
 
 let keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+let inputHandler: ((data: string) => void) | null = null;
 let mountOptions: { onFontsLoaded?: () => void } | null = null;
 
 const mockAdapter = {
@@ -34,7 +35,10 @@ const mockAdapter = {
   dispose: vi.fn(),
   write: vi.fn(),
   paste: vi.fn(),
-  onInput: vi.fn(() => ({ dispose: vi.fn() })),
+  onInput: vi.fn((callback: (data: string) => void) => {
+    inputHandler = callback;
+    return { dispose: vi.fn() };
+  }),
   onKeyEvent: vi.fn((callback: (event: KeyboardEvent) => boolean) => {
     keyHandler = callback;
     return { dispose: vi.fn() };
@@ -80,6 +84,7 @@ vi.mock('../terminal', () => ({
 describe('Terminal', () => {
   beforeEach(() => {
     keyHandler = null;
+    inputHandler = null;
     mountOptions = null;
     mockAdapter.cols = 80;
     mockAdapter.rows = 24;
@@ -290,7 +295,7 @@ describe('Terminal', () => {
     });
   });
 
-  it('renders MobileTerminalToolbar with fixed Resize contrast, theme tokens, and i18n fallback labels', async () => {
+  it('renders MobileTerminalToolbar with fixed Resize contrast, theme tokens, i18n fallback labels, and sticky modifier integration', async () => {
     Object.defineProperty(window, 'ontouchstart', {
       configurable: true,
       value: () => {},
@@ -303,10 +308,21 @@ describe('Terminal', () => {
 
     render(<Terminal cwd="F:/repo" visible />);
 
-    const resizeBtn = await screen.findByRole('button', { name: 'Resize' });
+    await waitFor(() => {
+      expect(inputHandler).not.toBeNull();
+    });
+
+    // Open More Keys drawer to inspect Resize & Debug
+    const moreBtn = await screen.findByRole('button', { name: '更多按键' });
+    fireEvent.click(moreBtn);
+
+    const resizeBtn = screen.getByRole('button', { name: 'Resize' });
     const debugBtn = screen.getByRole('button', { name: 'Debug' });
     const escBtn = screen.getByRole('button', { name: 'Esc' });
     const tabBtn = screen.getByRole('button', { name: 'Tab' });
+    const ctrlBtn = screen.getByRole('button', { name: 'Ctrl' });
+    const altBtn = screen.getByRole('button', { name: 'Alt' });
+    const ctrlCBtn = screen.getByRole('button', { name: '^C' });
 
     expect(tSpy).toHaveBeenCalledWith('terminal.mobileResize', 'Resize');
     expect(tSpy).toHaveBeenCalledWith('terminal.mobileDebug', 'Debug');
@@ -330,22 +346,51 @@ describe('Terminal', () => {
     expect(tabBtn.className).toContain('border-[var(--color-border)]');
     expect(tabBtn.className).toContain('rounded-md');
 
-    // Confirm key: first tap enters pending warning state, second tap sends & shows i18n toast
-    fireEvent.click(escBtn);
-    expect(escBtn.className).toContain('bg-[var(--color-warning)]/20');
-    expect(escBtn.className).toContain('text-[var(--color-warning)]');
-    expect(escBtn.className).not.toContain('yellow-');
-
+    // Esc sends immediately on single tap
     fireEvent.click(escBtn);
     expect(mockWsManager.writePty).toHaveBeenCalledWith('pty-F:-repo', '\x1b');
-    expect(tSpy).toHaveBeenCalledWith('terminal.mobileKeySent', {
-      key: 'Esc',
-      defaultValue: 'Esc sent',
+
+    // Sticky Ctrl transforms next character typed on xterm onInput and auto-clears
+    mockWsManager.writePty.mockClear();
+    fireEvent.click(ctrlBtn);
+    act(() => {
+      inputHandler?.('c');
+      inputHandler?.('c');
     });
-    const toast = screen.getByText('Esc sent');
+    expect(mockWsManager.writePty).toHaveBeenNthCalledWith(1, 'pty-F:-repo', '\x03');
+    expect(mockWsManager.writePty).toHaveBeenNthCalledWith(2, 'pty-F:-repo', 'c');
+
+    // Locked Alt persists across multiple software keyboard inputs
+    mockWsManager.writePty.mockClear();
+    fireEvent.click(altBtn);
+    fireEvent.click(altBtn);
+    act(() => {
+      inputHandler?.('f');
+      inputHandler?.('b');
+    });
+    expect(mockWsManager.writePty).toHaveBeenNthCalledWith(1, 'pty-F:-repo', '\x1bf');
+    expect(mockWsManager.writePty).toHaveBeenNthCalledWith(2, 'pty-F:-repo', '\x1bb');
+
+    // Confirm key (^C): first tap enters pending warning state, second tap sends & shows i18n toast
+    fireEvent.click(ctrlCBtn);
+    expect(ctrlCBtn.className).toContain('bg-[var(--color-warning)]/20');
+    expect(ctrlCBtn.className).toContain('text-[var(--color-warning)]');
+    expect(ctrlCBtn.className).not.toContain('yellow-');
+
+    fireEvent.click(ctrlCBtn);
+    expect(mockWsManager.writePty).toHaveBeenCalledWith('pty-F:-repo', '\x03');
+    expect(tSpy).toHaveBeenCalledWith('terminal.mobileKeySent', {
+      key: '^C',
+      defaultValue: '^C sent',
+    });
+    const toast = screen.getByText('^C sent');
     expect(toast.className).toContain('bg-[var(--color-bg-elevated)]');
     expect(toast.className).toContain('border-[var(--color-success)]/40');
     expect(toast.className).toContain('text-[var(--color-success)]');
+
+    // Explicit Keyboard dismiss button blurs adapter
+    fireEvent.click(screen.getByRole('button', { name: '收起键盘' }));
+    expect(mockAdapter.blur).toHaveBeenCalledTimes(1);
   });
 
   it('subscribes to window.visualViewport resize on mobile to keep terminal size synced', async () => {

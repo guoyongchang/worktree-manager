@@ -174,7 +174,7 @@ describe('TerminalPanel mobile voice controls', () => {
     expect(card?.innerHTML).not.toContain('bg-red-500');
   });
 
-  it('uses mobile touch targets on tab strip and keeps mountedTerminals mounted across tab switches', async () => {
+  it('uses mobile pill session tabs, active dots, duplicate button, and keeps mountedTerminals mounted across tab switches', async () => {
     const { TerminalPanel: Panel } = await import('./TerminalPanel');
     const tabs = [
       { path: '/repo/a', name: 'a', isRoot: false, isDuplicate: false },
@@ -182,6 +182,7 @@ describe('TerminalPanel mobile voice controls', () => {
     ];
     const mounted = new Set(['/repo/a', '/repo/b']);
     const activated = new Set(['/repo/a', '/repo/b']);
+    const onDuplicate = vi.fn();
 
     const { container, rerender } = render(
       <Panel
@@ -198,6 +199,7 @@ describe('TerminalPanel mobile voice controls', () => {
         onCloseAllTabs={vi.fn()}
         onToggle={vi.fn()}
         onCollapse={vi.fn()}
+        onDuplicate={onDuplicate}
         voiceStatus="ready"
         onToggleVoice={vi.fn()}
       />,
@@ -210,6 +212,17 @@ describe('TerminalPanel mobile voice controls', () => {
     expect(container.innerHTML).not.toContain('bg-blue-600');
     expect(container.innerHTML).not.toContain('bg-green-500');
     expect(container.innerHTML).not.toContain('text-green-400');
+
+    // Pill tabs and active/running indicator dots
+    const tabAEl = screen.getByText('a').parentElement!;
+    expect(tabAEl.className).toContain('max-sm:rounded-full');
+    expect(container.querySelector('[data-tab-status="active"]')).not.toBeNull();
+    expect(container.querySelector('[data-tab-status="running"]')).not.toBeNull();
+
+    // Quick duplicate active terminal button
+    const dupBtn = screen.getByRole('button', { name: 'terminal.duplicateTerminal' });
+    fireEvent.click(dupBtn);
+    expect(onDuplicate).toHaveBeenCalledWith('/repo/a');
 
     const closeTabBtns = screen.getAllByRole('button', { name: 'terminal.closeTerminalTab' });
     expect(closeTabBtns).toHaveLength(2);
@@ -242,6 +255,7 @@ describe('TerminalPanel mobile voice controls', () => {
         onCloseAllTabs={vi.fn()}
         onToggle={vi.fn()}
         onCollapse={vi.fn()}
+        onDuplicate={onDuplicate}
         voiceStatus="ready"
         onToggleVoice={vi.fn()}
       />,

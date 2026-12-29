@@ -8,39 +8,12 @@ import { TERMINAL } from '../constants';
 import { copyText } from '../lib/clipboard';
 import { TerminalRegistry } from '../terminal';
 import type { TerminalAdapter, Disposable, SearchOptions } from '../terminal';
-
-const ESC_CHAR = '\x1b';
-const CSI_CHAR = '\x9b';
-
-function sanitizePastedText(text: string): string {
-  return text.split(ESC_CHAR).join('').split(CSI_CHAR).join('');
-}
-
-function writeToPty(sessionId: string, data: string) {
-  if (!isTauri()) {
-    getWebSocketManager().writePty(sessionId, data);
-  } else {
-    callBackend('pty_write', { sessionId, data }).catch(() => {});
-  }
-}
-
-const TOOLBAR_BUTTONS = (() => {
-  const isMac = getPlatform() === 'mac';
-  const buttons: { label: string; data: string; confirm: boolean }[] = [
-    { label: 'Esc', data: '\x1b', confirm: true },
-    { label: isMac ? '⌃C' : 'Ctrl+C', data: '\x03', confirm: true },
-    ...(!isMac ? [{ label: 'Ctrl+D', data: '\x04', confirm: true }] : []),
-    { label: isMac ? '⌃Z' : 'Ctrl+Z', data: '\x1a', confirm: true },
-    { label: 'Tab', data: '\t', confirm: false },
-    { label: '←', data: '\x1b[D', confirm: false },
-    { label: '→', data: '\x1b[C', confirm: false },
-    { label: '↑', data: '\x1b[A', confirm: false },
-    { label: '↓', data: '\x1b[B', confirm: false },
-    { label: 'Home', data: '\x1b[H', confirm: false },
-    { label: 'End', data: '\x1b[F', confirm: false },
-  ];
-  return buttons;
-})();
+import {
+  MobileTerminalToolbar,
+  sanitizePastedText,
+  writeToPty,
+  type MobileTerminalToolbarHandle,
+} from './MobileTerminalToolbar';
 
 const DEBUG_INFO_ROW_GROUPS = [
   ['Session ID', 'Window Label', 'Platform'],
@@ -64,121 +37,6 @@ const DEBUG_INFO_WIDE_KEYS = new Set([
   'User Agent',
   'Current Time',
 ]);
-
-function MobileTerminalToolbar({
-  sessionId,
-  onResize,
-  onDebug,
-}: {
-  sessionId: string;
-  onResize?: () => void;
-  onDebug?: () => void;
-}) {
-  const { t } = useTranslation();
-  const [pendingBtn, setPendingBtn] = useState<string | null>(null);
-  const [sentToast, setSentToast] = useState<string | null>(null);
-  const toolbarRef = useRef<HTMLDivElement>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    };
-  }, []);
-
-  // Click outside toolbar / timeout clears pending state
-  useEffect(() => {
-    if (!pendingBtn) return;
-    const timer = setTimeout(() => setPendingBtn(null), 2000);
-    const handleOutside = (e: PointerEvent) => {
-      // Don't clear if the tap is inside the toolbar (let onClick handle it)
-      if (toolbarRef.current?.contains(e.target as Node)) return;
-      setPendingBtn(null);
-    };
-    document.addEventListener('pointerdown', handleOutside);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener('pointerdown', handleOutside);
-    };
-  }, [pendingBtn]);
-
-  const showSentToast = (label: string) => {
-    setSentToast(label);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => {
-      toastTimerRef.current = null;
-      setSentToast(null);
-    }, 800);
-  };
-
-  const handleBtn = (btn: typeof TOOLBAR_BUTTONS[0]) => {
-    // Blur any focused element to prevent keyboard popup
-    (document.activeElement as HTMLElement)?.blur();
-
-    if (btn.confirm) {
-      if (pendingBtn === btn.label) {
-        // Second tap — execute
-        writeToPty(sessionId, btn.data);
-        setPendingBtn(null);
-        showSentToast(btn.label);
-      } else {
-        // First tap — highlight
-        setPendingBtn(btn.label);
-      }
-    } else {
-      // No confirmation needed (arrows, tab, etc.)
-      writeToPty(sessionId, btn.data);
-      setPendingBtn(null);
-    }
-  };
-
-  return (
-    <div ref={toolbarRef} className="flex items-center gap-1.5 px-2 py-1.5 bg-[var(--color-bg-surface)]/95 border-t border-[var(--color-border)]/50 overflow-x-auto shrink-0 scrollbar-none"
-      style={{ touchAction: 'pan-x' }}
-    >
-      {TOOLBAR_BUTTONS.map((btn) => (
-        <button
-          key={btn.label}
-          onClick={() => handleBtn(btn)}
-          className={`shrink-0 rounded-md min-h-8 px-2.5 text-xs font-medium select-none touch-manipulation transition-colors ${
-            pendingBtn === btn.label
-              ? 'bg-[var(--color-warning)]/20 text-[var(--color-warning)] ring-1 ring-[var(--color-warning)]/50 border border-[var(--color-warning)]/40'
-              : 'bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)] border border-[var(--color-border)] active:bg-[var(--color-border)]'
-          }`}
-        >
-          {btn.label}
-        </button>
-      ))}
-      {onResize && (
-        <button
-          onClick={() => {
-            (document.activeElement as HTMLElement)?.blur();
-            onResize();
-          }}
-          className="shrink-0 rounded-md min-h-8 px-2.5 bg-[var(--color-accent)]/15 text-[var(--color-accent)] border border-[var(--color-accent)]/30 active:bg-[var(--color-accent)]/25 text-xs font-medium select-none touch-manipulation transition-colors"
-        >
-          {t('terminal.mobileResize', 'Resize')}
-        </button>
-      )}
-      {onDebug && (
-        <button
-          onClick={() => {
-            (document.activeElement as HTMLElement)?.blur();
-            onDebug();
-          }}
-          className="shrink-0 rounded-md min-h-8 px-2.5 bg-[var(--color-warning)]/15 text-[var(--color-warning)] border border-[var(--color-warning)]/30 active:bg-[var(--color-warning)]/25 text-xs font-medium select-none touch-manipulation transition-colors"
-        >
-          {t('terminal.mobileDebug', 'Debug')}
-        </button>
-      )}
-      {sentToast && (
-        <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[100] px-4 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-success)]/40 text-[var(--color-success)] text-sm font-medium shadow-lg pointer-events-none animate-pulse">
-          {t('terminal.mobileKeySent', { key: sentToast, defaultValue: `${sentToast} sent` })}
-        </div>
-      )}
-    </div>
-  );
-}
 
 interface TerminalProps {
   cwd: string;
@@ -248,6 +106,7 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
     y: number;
   }>({ visible: false, x: 0, y: 0 });
   const [isMobile, setIsMobile] = useState(false);
+  const mobileToolbarRef = useRef<MobileTerminalToolbarHandle>(null);
   const longPressTimer = useRef<NodeJS.Timeout | null>(null);
   const initStatusRef = useRef<string | null>(null);
   const [initStatus, setInitStatus] = useState<string | null>(null);
@@ -320,15 +179,22 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
     setContextMenu(prev => ({ ...prev, visible: false }));
   }, []);
 
+  const copySelection = useCallback(async () => {
+    if (!adapterRef.current) return false;
+    const selection = adapterRef.current.getSelection();
+    if (!selection) return false;
+    return copyText(selection);
+  }, []);
+
   const handleCopy = useCallback(() => {
-    if (adapterRef.current) {
-      const selection = adapterRef.current.getSelection();
-      if (selection) {
-        void copyText(selection);
-      }
-    }
+    void copySelection();
     handleCloseContextMenu();
-  }, [handleCloseContextMenu]);
+  }, [copySelection, handleCloseContextMenu]);
+
+  const handleDismissKeyboard = useCallback(() => {
+    (document.activeElement as HTMLElement)?.blur();
+    adapterRef.current?.blur();
+  }, []);
 
   const sendPastedText = useCallback((text: string, source: 'clipboard-event' | 'fallback' | 'menu' = 'clipboard-event') => {
     if (!text) return;
@@ -900,7 +766,10 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
         // not the terminal's. Doing it here broke CJK input flows where users explicitly
         // wanted full-width characters in the shell.
         const inputDisposable = adapter.onInput((data) => {
-          writeToPty(sessionIdRef.current, data);
+          const transformed = mobileToolbarRef.current
+            ? mobileToolbarRef.current.consumeActiveModifiers(data)
+            : data;
+          writeToPty(sessionIdRef.current, transformed);
         });
         inputDisposableRef.current = inputDisposable;
 
@@ -1321,7 +1190,16 @@ const TerminalInner = forwardRef<TerminalHandle, TerminalProps>(({ cwd, visible,
           </>
         )}
       </div>
-      {isMobile && <MobileTerminalToolbar sessionId={sessionIdRef.current} onResize={() => handleResize(true)} onDebug={handleShowDebugInfo} />}
+      {isMobile && (
+        <MobileTerminalToolbar
+          ref={mobileToolbarRef}
+          sessionId={sessionIdRef.current}
+          onResize={() => handleResize(true)}
+          onDebug={handleShowDebugInfo}
+          onCopy={copySelection}
+          onDismissKeyboard={handleDismissKeyboard}
+        />
+      )}
     </div>
   );
 });

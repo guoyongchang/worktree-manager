@@ -15,6 +15,7 @@ import {
   ChevronDownIcon,
   CheckIcon,
   CloseIcon,
+  PlusIcon,
   MaximizeIcon,
   RestoreIcon,
   VerticalExpandIcon,
@@ -307,6 +308,7 @@ interface TerminalPanelProps {
   selectedEditor?: string;
   searchRequestNonce?: number;
   onReorderTabs?: (orderedPaths: string[]) => void;
+  onDuplicate?: (path: string) => void;
 }
 
 export const TerminalPanel: FC<TerminalPanelProps> = ({
@@ -347,6 +349,7 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
   selectedEditor,
   searchRequestNonce = 0,
   onReorderTabs,
+  onDuplicate,
 }) => {
   // Derive effective fullscreen state: new fullscreenMode prop takes priority over legacy isFullscreen
   const isFullscreen = fullscreenMode ? fullscreenMode === 'full' : isFullscreenProp;
@@ -527,8 +530,8 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
           </span>
           <ChevronIcon expanded={visible} className="w-3 h-3 text-[var(--color-text-muted)]" />
         </div>
-        <div className={`flex-1 min-w-0 scrollbar-none ${visible ? 'max-h-24 overflow-y-auto' : 'overflow-x-auto'}`}>
-          <div className={`flex items-center gap-0.5 px-1 ${visible ? 'flex-wrap py-0.5' : ''}`}>
+        <div className={`flex-1 min-w-0 scrollbar-none ${visible ? 'max-h-24 overflow-y-auto max-sm:max-h-none max-sm:overflow-y-hidden max-sm:overflow-x-auto' : 'overflow-x-auto'}`}>
+          <div className={`flex items-center gap-0.5 max-sm:gap-1 px-1 max-sm:px-1.5 ${visible ? 'flex-wrap max-sm:flex-nowrap py-0.5 max-sm:py-1' : ''}`}>
             {terminalTabs.map(tab => {
               const isActive = activeTerminalTab === tab.path;
               const isActivated = activatedTerminals.has(tab.path);
@@ -561,11 +564,11 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                     setDraggingPath(null);
                     setDropPath(null);
                   }}
-                  className={`group px-2 py-1.5 max-sm:px-2.5 max-sm:py-2 text-xs font-medium whitespace-nowrap rounded-t transition-colors flex items-center gap-1 shrink-0 ${onReorderTabs && visible && !IS_MOBILE ? 'cursor-grab' : 'cursor-pointer'} ${draggingPath === tab.path ? 'opacity-40' : ''} ${dropPath === tab.path && draggingPath && draggingPath !== tab.path ? 'ring-1 ring-[var(--color-accent)]' : ''} ${isActive
-                    ? 'bg-[var(--color-bg-base)] text-[var(--color-accent)] border-t border-l border-r border-[var(--color-border)]'
+                  className={`group px-2 py-1.5 max-sm:px-2.5 max-sm:py-1.5 text-xs font-medium whitespace-nowrap rounded-t max-sm:rounded-full transition-colors flex items-center gap-1 shrink-0 ${onReorderTabs && visible && !IS_MOBILE ? 'cursor-grab' : 'cursor-pointer'} ${draggingPath === tab.path ? 'opacity-40' : ''} ${dropPath === tab.path && draggingPath && draggingPath !== tab.path ? 'ring-1 ring-[var(--color-accent)]' : ''} ${isActive
+                    ? 'bg-[var(--color-bg-base)] text-[var(--color-accent)] border-t border-l border-r border-[var(--color-border)] max-sm:bg-[var(--color-accent)]/15 max-sm:border max-sm:border-[var(--color-accent)]/40'
                     : isActivated
-                      ? 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]/50'
-                      : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-elevated)]/50 hover:text-[var(--color-text-secondary)]'
+                      ? 'text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-elevated)]/50 max-sm:bg-[var(--color-bg-elevated)]/70 max-sm:border max-sm:border-[var(--color-border)]'
+                      : 'text-[var(--color-text-muted)] hover:bg-[var(--color-bg-elevated)]/50 hover:text-[var(--color-text-secondary)] max-sm:border max-sm:border-transparent'
                     }`}
                   onClick={() => {
                     if (tabLongPressFiredRef.current) return;
@@ -582,6 +585,15 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                   onTouchEnd={handleTabTouchEnd}
                   onTouchMove={handleTabTouchMove}
                 >
+                  {isActivated && (
+                    <span
+                      data-tab-status={isActive ? 'active' : 'running'}
+                      className={`hidden max-sm:inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
+                        isActive ? 'bg-[var(--color-accent)]' : 'bg-[var(--color-success)]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  )}
                   {tab.isRoot && <FolderIcon className="w-3 h-3" />}
                   <span>{tab.name}</span>
                   {tab.isDuplicate && (
@@ -620,6 +632,26 @@ export const TerminalPanel: FC<TerminalPanelProps> = ({
                 </div>
               );
             })}
+            {visible && activeTerminalTab && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onDuplicate) {
+                    onDuplicate(activeTerminalTab);
+                    return;
+                  }
+                  const activeTab = terminalTabs.find((tab) => tab.path === activeTerminalTab);
+                  if (activeTab) {
+                    onTabContextMenu(e, activeTab.path, activeTab.name);
+                  }
+                }}
+                className={`${IS_MOBILE_WEB ? 'inline-flex' : 'hidden max-sm:inline-flex'} shrink-0 w-7 h-7 items-center justify-center rounded-full bg-[var(--color-bg-elevated)] border border-[var(--color-border)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] active:bg-[var(--color-border)] transition-colors`}
+                aria-label={t('terminal.duplicateTerminal')}
+              >
+                <PlusIcon className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
         {/* Quick action badges + Worktree name badge (fullscreen only) */}
